@@ -1,496 +1,752 @@
--- Pool Robot (iAquaLink / Zodiac) - Control4 DriverWorks driver
+-- Pool Robot (iAquaLink / Zodiac / Polaris) - Control4 Experience driver
 -- ---------------------------------------------------------------------
--- Controls a Zodiac/iAquaLink robotic pool cleaner over its
--- reverse-engineered cloud API (derived from a mitmproxy capture of the
--- official iAquaLink iOS app). Exposes two commands:
---   StartCleaning
---   StopCleaning
--- available both as direct device commands and as Actions-tab buttons
--- in Composer Pro programming.
+-- An Experience (uibutton proxy) driver with a driver-hosted web UI.
+-- Tapping the Pool Robot icon in the Control4 app opens a control page
+-- (www/ui/index.html) where the user can:
+--   * see the robot's live status, time remaining and canister state
+--   * start / stop a cleaning cycle
+--   * change the cleaning mode (Floor Only, Floor & Walls, ...)
+--   * add or remove cleaning time in steps (the robot's "stepper")
 --
--- Uses only confirmed Control4 DriverWorks APIs:
---   C4:urlGet / C4:urlPost + global ReceivedAsync()   (HTTP)
---   C4:CreateNetworkConnection / C4:NetConnect /
---     C4:SendToNetwork + global OnConnectionStatusChanged() /
---     ReceivedFromNetwork()                            (raw TCP/TLS)
---   C4:Base64Encode, C4:Hash                            (WS handshake)
---   C4:UpdateProperty, C4:ErrorLog
+-- The page talks to this driver through the UI Button proxy's
+-- JavaScript API: C4.sendCommand() for commands, and DataToUI messages
+-- (C4:SendDataToUI) for status pushes.
+--
+-- Cloud API (reverse-engineered from the iAquaLink app; unofficial):
+--   Login       POST https://prod.zodiac-io.com/users/v1/login
+--   Robot list  GET  https://r-api.iaqualink.net/devices.json
+--   Status      GET  https://prod.zodiac-io.com/devices/v1/{serial}/shadow
+--   Commands    WSS  wss://prod-socket.zodiac-io.com/devices
+--     setCleanerState  equipment.robot.state   1=start 0=stop
+--     setCleaningMode  equipment.robot.prCyc   cleaning mode (0-3)
+--     setCleaningMode  equipment.robot.stepper extra minutes on the cycle
 --
 -- JSON handled by the bundled dkjson.lua (MIT licensed, David Kolf).
 -- ---------------------------------------------------------------------
 
 local json = require("dkjson")
 
+DRIVER_VERSION = "14"
+
 -- ===================== Constants =====================
-local LOGIN_URL  = "https://prod.zodiac-io.com/users/v1/login"
-local WS_HOST    = "prod-socket.zodiac-io.com"
-local WS_PORT    = 443
-local WS_PATH    = "/devices"
-local NET_BINDING = 6001
-
--- Device list endpoint (same one the iAquaLink app uses to list the
--- account's equipment). Needs the login's authentication_token + user id.
+local LOGIN_URL   = "https://prod.zodiac-io.com/users/v1/login"
+local STATUS_URL  = "https://prod.zodiac-io.com/devices/v1/%s/shadow"
 local DEVICES_URL = "https://r-api.iaqualink.net/devices.json"
-local API_KEY     = "EOOEMOW4YR6QNB07"
-
--- Devices whose name (case-insensitive) is in this set are left out of
--- the "Robot" dropdown.
-local EXCLUDED_DEVICE_NAMES = { ["vr"] = true }
-
-local NO_ROBOTS_ITEM = "(no robots found - use Refresh Robot List)"
+local API_KEY     = "EOOEMOW4YR6QNB07" -- public app key embedded in the iAquaLink app
+local WS_HOST     = "prod-socket.zodiac-io.com"
+local WS_PORT     = 443
+local WS_PATH     = "/devices"
+NET_BINDING       = 6001
+PROXY_BINDING     = 5001
 
 -- Behind an Imperva WAF that 403s requests without an app-like
 -- User-Agent -- mirror what the real iAquaLink app sends.
 local USER_AGENT = "iAqualink/956 CFNetwork/3860.600.12 Darwin/25.5.0"
 
+-- Devices whose name (case-insensitive) is in this set are left out of
+-- the "Robot" dropdown.
+local EXCLUDED_DEVICE_NAMES = { ["vr"] = true }
+local NO_ROBOTS_ITEM = "(no robots found - use Refresh Robot List)"
+
+MIN_POLL_INTERVAL_SECONDS = 15   -- floor for the scheduled poll
+UI_REFRESH_MIN_SECONDS    = 10   -- the UI can't force a poll more often than this
+COMMAND_ACK_TIMEOUT       = 8    -- seconds to wait for the cloud to echo a command
+UNCONFIRMED_STEP_DELAY    = 2    -- seconds between messages that expect no echo
+POST_COMMAND_POLL_DELAY   = 4    -- seconds after a command before re-reading status
+DEFAULT_STEP_MINUTES      = 15   -- used when the robot doesn't report stepperAdjTime
+MAX_EXTRA_MINUTES         = 240  -- upper bound for the stepper
+
+-- Cleaning modes for the VR / Vortex family (equipment.robot.prCyc).
+-- durationKey is the matching entry in equipment.robot.durations.
+-- Mapping comes from community captures of VR robots (RA 65xx iQ,
+-- Polaris VRX iQ+); other families use different codes.
+MODES = {
+	[0] = { name = "Waterline Only",      short = "Waterline",     durationKey = "waterTim" },
+	[1] = { name = "Floor Only",          short = "Floor",         durationKey = "quickTim" },
+	[2] = { name = "Smart Floor & Walls", short = "Smart",         durationKey = "smartTim" },
+	[3] = { name = "Floor & Walls",       short = "Floor & Walls", durationKey = "deepTim" },
+}
+MODE_ORDER = { 1, 3, 2, 0 } -- display order in the UI and Composer
+
+ROBOT_STATES = { [0] = "Idle", [1] = "Cleaning", [2] = "Paused", [3] = "Returning" }
+
 -- ===================== Driver state =====================
-gIdToken = nil        -- Cognito id_token from login, used as WS bearer
+gDebugMode = "Off"
+
+-- auth
+gIdToken = nil        -- Cognito id_token (bearer for shadow + websocket)
 gUserId = nil         -- account user id
-gLoginTicket = nil    -- C4:urlPost ticket for the in-flight login request
-gPendingAction = nil  -- 1 (start) / 0 (stop) / nil - queued command
-gWsSerial = nil       -- serial number the current/target ws session is for
-gWsConnected = false  -- raw TCP/TLS connection up
-gWsHandshakeDone = false -- WS upgrade handshake completed
-gWsAuthorized = false -- seen the device's reported state since connecting
-gWsBuffer = ""        -- inbound byte buffer for HTTP/WS parsing
-gWsKey = nil          -- Sec-WebSocket-Key sent, needed to check the accept hash
-gWsFragment = nil     -- accumulates a message split across continuation frames
-gSentState = nil      -- state (0/1) most recently commanded, to match the server's ack
-gCloseTimerId = nil   -- pending force-close timer, if any (see SendSetCleanerState)
-gDebugMode = "Off"    -- mirrors the "Debug Mode" property ("Off" / "Print")
-gPollTimerId = nil    -- repeating status-poll timer, if polling is enabled
-gStatusTicket = nil   -- C4:urlGet ticket for the in-flight status-poll request
-gPollAfterLogin = false -- a poll is waiting on an in-flight login to finish
-gAuthToken = nil      -- legacy authentication_token from login, used for devices.json
-gDevicesTicket = nil  -- C4:urlGet ticket for the in-flight device list request
-gRefreshAfterLogin = false -- fetch the device list once the login completes
-gDevicesRetried = false    -- already re-logged-in once after a 401 on devices.json
-gRobotLabels = {}     -- dropdown label -> serial number
-gCanisterFull = nil   -- last reported canister flag (true/false), nil = unknown
+gAuthToken = nil      -- legacy authentication_token (devices.json)
+gLoginTicket = nil
+gAfterLogin = {}      -- set of things to do once login completes: poll / devices / commands
 
-STATUS_URL = "https://prod.zodiac-io.com/devices/v1/%s/shadow"
-MIN_POLL_INTERVAL_SECONDS = 15 -- floor to avoid hammering the API
+-- http tickets
+gStatusTicket = nil
+gDevicesTicket = nil
+gDevicesRetried = false
+gStatusRetried = false
+gLastPollTime = 0
 
--- ===================== Debug logging =====================
--- C4:ErrorLog always writes to the persistent driver_debug.log regardless
--- of this setting. print() only reaches the Composer Pro Lua tab's output
--- window if BOTH: (a) that tab is open, and (b) C4:AllowExecute(true) was
--- called -- the Lua console is locked by default, so print() silently
--- goes nowhere until that's set. See OnDriverInit.
+-- robot list
+gRobotLabels = {}     -- dropdown label -> serial
+
+-- robot status (merged from shadow polls and websocket reports)
+gStatus = {}
+gStatusKnown = false  -- at least one report received since boot
+gPrevState = nil      -- last robot.state seen, for Cleaning Started/Stopped events
+gPrevError = nil      -- last errorState seen, for the Robot Error event
+gCanisterFull = nil   -- last canister flag (true/false), nil = unknown
+
+-- websocket session
+gWsSerial = nil
+gWsConnected = false
+gWsHandshakeDone = false
+gWsAuthorized = false
+gWsBuffer = ""
+gWsKey = nil
+gWsFragment = nil
+gCmdQueue = {}        -- pending robot commands, sent in order once authorized
+gInFlight = nil       -- command sent and awaiting the cloud's echo
+gBusyText = nil       -- shown in the UI while commands are in progress
+gLastError = nil      -- last command/connection problem, shown in the UI
+
+-- timers
+gPollTimerId = nil
+gTickTimerId = nil
+gStepTimerId = nil
+gPostCmdTimerId = nil
+
+-- ===================== Logging =====================
+-- C4:ErrorLog always writes to the driver log. print() reaches Composer's
+-- Lua tab only when Debug Mode is Print and C4:AllowExecute(true) is set.
 function DebugPrint(msg)
+	msg = "Pool Robot: " .. tostring(msg)
 	C4:ErrorLog(msg)
 	if gDebugMode == "Print" then
 		print(msg)
 	end
 end
 
--- ===================== Driver lifecycle =====================
-
-function OnDriverInit()
-	-- Unlocks the Lua execute/output window in Composer Pro's Lua tab so
-	-- print() calls are actually visible there. Without this, print()
-	-- output is silently dropped no matter what Debug Mode is set to.
-	C4:AllowExecute(true)
-
-	gDebugMode = Properties["Debug Mode"] or "Off"
-	C4:UpdateProperty("Status", "Idle")
-	C4:CreateNetworkConnection(NET_BINDING, WS_HOST, "SSL")
-	C4:NetPortOptions(NET_BINDING, WS_PORT, "SSL", {})
-
-	-- Restore the previously selected robot so the dropdown shows it
-	-- before the device list has been fetched again. Falls back to the
-	-- old free-text "Robot Serial" value when upgrading from v10.
-	local serial = PersistData["RobotSerial"] or Properties["Robot Serial"]
-	local label = PersistData["RobotLabel"] or serial
-	if serial ~= nil and serial ~= "" then
-		SetSelectedRobot(label, serial)
-		C4:UpdatePropertyList("Robot", label, label)
-	end
-
-	-- Restore the last known canister state so a reboot doesn't re-fire
-	-- the "Canister Full" event for a canister we already reported.
-	if PersistData["CanisterFull"] ~= nil then
-		gCanisterFull = PersistData["CanisterFull"]
-		C4:UpdateProperty("Canister", gCanisterFull and "Full" or "OK")
-	end
-
-	DisplayState(false, DEFAULT_PROXY_BINDINGID, true)
-	RestartPolling()
-	DebugPrint("Pool Robot driver initialized")
+function SetStatusText(text)
+	C4:UpdateProperty("Status", text)
+	gStatusText = text
 end
 
-function OnDriverLateInit()
-	-- Populate the Robot dropdown if credentials are already entered.
-	if HaveCredentials() then
-		RefreshRobotList()
-	end
-	PollStatus()
+-- ===================== Small helpers =====================
+function Trim(s)
+	return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
-function OnPropertyChanged(sProperty)
-	if sProperty == "Debug Mode" then
-		gDebugMode = Properties["Debug Mode"]
-		DebugPrint("Pool Robot: Debug Mode set to " .. tostring(gDebugMode))
-	end
-
-	if sProperty == "Email" or sProperty == "Password" then
-		-- force re-login next command if credentials change, and reload
-		-- the robot list for the (possibly different) account
-		gIdToken, gUserId, gAuthToken = nil, nil, nil
-		if HaveCredentials() then
-			RefreshRobotList()
-		end
-	end
-
-	if sProperty == "Robot" then
-		local label = Properties["Robot"]
-		local serial = gRobotLabels[label] or SerialFromLabel(label)
-		if serial ~= nil and serial ~= "" then
-			local changed = serial ~= GetSelectedSerial()
-			SetSelectedRobot(label, serial)
-			DebugPrint("Pool Robot: selected robot " .. tostring(label))
-			if changed then
-				PollStatus()
-			end
-		end
-	end
-
-	if sProperty == "Poll Interval (Seconds)" then
-		RestartPolling()
-	end
+function XmlEscape(s)
+	return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
 end
 
--- (Re)starts the repeating status-poll timer based on the "Poll Interval
--- (Seconds)" property. An empty/zero/invalid value disables polling.
-function RestartPolling()
-	if gPollTimerId ~= nil then
-		gPollTimerId = C4:KillTimer(gPollTimerId)
-	end
-
-	local interval = tonumber(Properties["Poll Interval (Seconds)"])
-	if interval == nil or interval <= 0 then
-		DebugPrint("Pool Robot: status polling disabled")
-		return
-	end
-	if interval < MIN_POLL_INTERVAL_SECONDS then
-		interval = MIN_POLL_INTERVAL_SECONDS
-	end
-
-	gPollTimerId = C4:AddTimer(interval, "SECONDS", true)
-	DebugPrint("Pool Robot: status polling every " .. tostring(interval) .. "s")
+function Now()
+	return os.time()
 end
 
--- ===================== Command dispatch =====================
--- StartCleaning/StopCleaning work both as direct commands (from the
--- <commands> list) and, via the ACTION parameter, as Actions-tab button
--- presses (from the <actions> list) -- Director sends command
--- "LUA_ACTION" with tParams.ACTION set to the action's mapped command
--- name in that case.
-
-gCleaningActive = false -- tracks last commanded state, for the tap-to-toggle icon
-DEFAULT_PROXY_BINDINGID = 5001
-
-function ExecuteCommand(sCommand, tParams)
-	DebugPrint("Pool Robot: ExecuteCommand(" .. tostring(sCommand) .. ")")
-	if sCommand == "StartCleaning" then
-		QueueCleanerState(1)
-	elseif sCommand == "StopCleaning" then
-		QueueCleanerState(0)
-	elseif sCommand == "RefreshRobotList" then
-		RefreshRobotList()
-	elseif sCommand == "SELECT" then
-		-- Fallback in case this proxy/OS version routes the button tap
-		-- through ExecuteCommand rather than ReceivedFromProxy.
-		HandleButtonSelect(DEFAULT_PROXY_BINDINGID)
-	elseif sCommand == "LUA_ACTION" and tParams ~= nil then
-		if tParams.ACTION == "StartCleaning" then
-			QueueCleanerState(1)
-		elseif tParams.ACTION == "StopCleaning" then
-			QueueCleanerState(0)
-		elseif tParams.ACTION == "RefreshRobotList" then
-			RefreshRobotList()
-		end
-	end
+function HaveCredentials()
+	local email, password = Properties["Email"], Properties["Password"]
+	return email ~= nil and email ~= "" and password ~= nil and password ~= ""
 end
-
--- Shared toggle handler for a button tap, regardless of which Director
--- callback delivered it.
-function HandleButtonSelect(idBinding)
-	local newState = not gCleaningActive
-	QueueCleanerState(newState and 1 or 0)
-	DisplayState(newState, idBinding)
-end
-
--- Updates the icon/property/event for a cleaning-state change, whether
--- triggered by a tap or by syncing the robot's actual reported state.
--- Confirmed real mechanism (from a working uibutton driver example):
--- C4:SendToProxy(binding, "ICON_CHANGED", {icon=<state id>, icon_description=<label>})
--- plus C4:UpdateProperty("Current State", <label>) to match. State IDs
--- here ("Default"/"Selected") match driver.xml's <state id="..."> names.
-function DisplayState(isCleaning, idBinding, initializing)
-	gCleaningActive = isCleaning
-	idBinding = idBinding or DEFAULT_PROXY_BINDINGID
-
-	local label = isCleaning and "Cleaning" or "Idle"
-	local iconState = isCleaning and "Selected" or "Default"
-
-	C4:SendToProxy(idBinding, "ICON_CHANGED", { icon = iconState, icon_description = label })
-	C4:UpdateProperty("Current State", label)
-	if not initializing then
-		C4:FireEvent(label)
-	end
-end
-
--- Called by Director when the bound UIButton proxy sends a message --
--- specifically the "SELECT" command when the user taps the icon in
--- Navigator. Each tap toggles between starting and stopping the robot.
---
--- NOTE: the exact notification Director expects to flip the icon's
--- visual "Selected" state (declared via <state id="Selected"> in
--- driver.xml) wasn't confirmed against a live example, so ICON_CHANGED
--- below is a best-effort guess at the real notification name/params --
--- check the Lua log (DebugPrint call below) to see what actually
--- happens when you tap the icon, and adjust this if the highlight
--- doesn't update.
-function ReceivedFromProxy(idBinding, sCommand, tParams)
-	DebugPrint("Pool Robot: ReceivedFromProxy(" .. tostring(sCommand) .. ") on binding " .. tostring(idBinding))
-
-	if sCommand == "SELECT" then
-		HandleButtonSelect(idBinding)
-	else
-		-- Control4 doesn't document a specific "the icon is about to be
-		-- displayed" event for a plain uibutton proxy the way it does
-		-- for SELECT, so this treats any OTHER message the proxy sends
-		-- as a cue to refresh status (the icon then updates via
-		-- DisplayState inside HandleStatusResponse once the poll
-		-- returns). If the Lua log shows a specific command name
-		-- firing reliably on render, switch this to check for that
-		-- command by name instead of "any command".
-		PollStatus()
-	end
-end
-
--- ===================== Login =====================
 
 function GetSelectedSerial()
 	local serial = PersistData["RobotSerial"]
 	if serial == nil or serial == "" then
 		serial = Properties["Robot Serial"]
 	end
+	if serial == nil or serial == "" then
+		return nil
+	end
 	return serial
 end
 
-function QueueCleanerState(state)
+function GetSelectedLabel()
+	return PersistData["RobotLabel"] or GetSelectedSerial() or ""
+end
+
+-- Accepts a mode as a number (0-3), a numeric string, or a mode name
+-- ("Floor & Walls", "floor and walls", "Smart", ...). Returns the prCyc
+-- code or nil.
+function ParseMode(value)
+	if value == nil then
+		return nil
+	end
+	local n = tonumber(value)
+	if n ~= nil and MODES[n] ~= nil then
+		return n
+	end
+	local key = string.lower(Trim(value)):gsub(" and ", " & ")
+	for code, m in pairs(MODES) do
+		if string.lower(m.name) == key or string.lower(m.short) == key then
+			return code
+		end
+	end
+	return nil
+end
+
+function ParamValue(tParams, ...)
+	if type(tParams) ~= "table" then
+		return nil
+	end
+	for _, k in ipairs({ ... }) do
+		if tParams[k] ~= nil then
+			return tParams[k]
+		end
+		if tParams[string.upper(k)] ~= nil then
+			return tParams[string.upper(k)]
+		end
+		if tParams[string.lower(k)] ~= nil then
+			return tParams[string.lower(k)]
+		end
+	end
+	return nil
+end
+
+-- ===================== Driver lifecycle =====================
+
+function OnDriverInit()
+	C4:AllowExecute(true)
+	gDebugMode = Properties["Debug Mode"] or "Off"
+	SetStatusText("Starting")
+
+	C4:CreateNetworkConnection(NET_BINDING, WS_HOST, "SSL")
+	C4:NetPortOptions(NET_BINDING, WS_PORT, "SSL", {})
+
+	C4:AddVariable("ROBOT_STATE", "Unknown", "STRING", true, false)
+	C4:AddVariable("IS_CLEANING", "0", "BOOL", true, false)
+	C4:AddVariable("CLEANING_MODE", "", "STRING", true, false)
+	C4:AddVariable("TIME_REMAINING", "0", "NUMBER", true, false)
+	C4:AddVariable("CANISTER_FULL", "0", "BOOL", true, false)
+
+	-- Restore the selected robot so the dropdown shows it before the
+	-- device list is fetched again (falls back to the v10 free-text serial).
 	local serial = GetSelectedSerial()
-	if serial == nil or serial == "" then
-		C4:UpdateProperty("Status", "Error: no robot selected")
+	if serial ~= nil then
+		local label = GetSelectedLabel()
+		SetSelectedRobot(label, serial)
+		C4:UpdatePropertyList("Robot", label, label)
+	end
+
+	-- Restore the canister flag so a reboot doesn't re-fire Canister Full.
+	if PersistData["CanisterFull"] ~= nil then
+		gCanisterFull = PersistData["CanisterFull"]
+		C4:UpdateProperty("Canister", gCanisterFull and "Full" or "OK")
+		C4:SetVariable("CANISTER_FULL", gCanisterFull and "1" or "0")
+	end
+
+	C4:UpdateProperty("Driver Version", DRIVER_VERSION)
+	SetIcon(false)
+	RestartPolling()
+	gTickTimerId = C4:AddTimer(60, "SECONDS", true)
+	DebugPrint("driver initialized (v" .. DRIVER_VERSION .. ")")
+end
+
+function OnDriverLateInit()
+	-- web_view_url is declared in driver.xml; re-send it in case the
+	-- project was upgraded from the plain-button version of this driver.
+	C4:SendToProxy(PROXY_BINDING, "URL_CHANGED", { url = UiUrl() })
+	if HaveCredentials() then
+		RefreshRobotList()
+	end
+	PollStatus(true)
+end
+
+function OnDriverDestroyed()
+	CloseWebSocket()
+end
+
+function UiUrl()
+	return "controller://driver/PoolRobotButton/ui/index.html"
+end
+
+function OnPropertyChanged(sProperty)
+	if sProperty == "Debug Mode" then
+		gDebugMode = Properties["Debug Mode"]
+		DebugPrint("Debug Mode set to " .. tostring(gDebugMode))
+	elseif sProperty == "Email" or sProperty == "Password" then
+		gIdToken, gUserId, gAuthToken = nil, nil, nil
+		if HaveCredentials() then
+			RefreshRobotList()
+		end
+	elseif sProperty == "Robot" then
+		local label = Properties["Robot"]
+		local serial = gRobotLabels[label] or SerialFromLabel(label)
+		if serial ~= nil and serial ~= "" then
+			local changed = serial ~= GetSelectedSerial()
+			SetSelectedRobot(label, serial)
+			DebugPrint("selected robot " .. tostring(label))
+			if changed then
+				gStatus, gStatusKnown, gPrevState, gPrevError = {}, false, nil, nil
+				PollStatus(true)
+			end
+		end
+	elseif sProperty == "Poll Interval (Seconds)" then
+		RestartPolling()
+	elseif sProperty == "UI Theme" then
+		PushStatusToUI()
+	end
+end
+
+function RestartPolling()
+	if gPollTimerId ~= nil then
+		gPollTimerId = C4:KillTimer(gPollTimerId)
+	end
+	local interval = tonumber(Properties["Poll Interval (Seconds)"])
+	if interval == nil or interval <= 0 then
+		DebugPrint("scheduled polling disabled")
 		return
 	end
+	if interval < MIN_POLL_INTERVAL_SECONDS then
+		interval = MIN_POLL_INTERVAL_SECONDS
+	end
+	gPollTimerId = C4:AddTimer(interval, "SECONDS", true)
+	DebugPrint("polling every " .. tostring(interval) .. "s")
+end
 
-	gPendingAction = state
-
-	if gIdToken ~= nil and gUserId ~= nil then
-		ConnectAndSend(serial, state)
-	else
-		Login()
+function OnTimerExpired(idTimer)
+	if idTimer == gPollTimerId then
+		PollStatus(true)
+	elseif idTimer == gTickTimerId then
+		-- No network: recompute time remaining so the property/variable
+		-- count down between polls while the robot is cleaning.
+		if gStatusKnown and IsActiveState(gStatus.state) then
+			PublishStatus(false)
+		end
+	elseif idTimer == gStepTimerId then
+		gStepTimerId = nil
+		OnCommandStepDone(false)
+	elseif idTimer == gPostCmdTimerId then
+		gPostCmdTimerId = nil
+		PollStatus(true)
 	end
 end
 
-function HaveCredentials()
-	local email = Properties["Email"]
-	local password = Properties["Password"]
-	return email ~= nil and email ~= "" and password ~= nil and password ~= ""
+-- ===================== Commands =====================
+-- Every command is reachable three ways: Composer programming / the
+-- Actions tab (ExecuteCommand, LUA_ACTION), and the web UI
+-- (C4.sendCommand -> ExecuteCommand when async, UIRequest when not).
+
+function HandleCommand(sCommand, tParams)
+	DebugPrint("command " .. tostring(sCommand))
+	if sCommand == "StartCleaning" then
+		CmdSetCleaning(true)
+	elseif sCommand == "StopCleaning" then
+		CmdSetCleaning(false)
+	elseif sCommand == "ToggleCleaning" then
+		CmdSetCleaning(not IsActiveState(gStatus.state))
+	elseif sCommand == "SetCleaningMode" then
+		CmdSetMode(ParamValue(tParams, "Mode", "mode"))
+	elseif sCommand == "AddTime" then
+		CmdAdjustTime(1)
+	elseif sCommand == "ReduceTime" then
+		CmdAdjustTime(-1)
+	elseif sCommand == "SetExtraTime" then
+		CmdSetExtraTime(ParamValue(tParams, "Minutes", "minutes"))
+	elseif sCommand == "RefreshStatus" then
+		PollStatus(true)
+	elseif sCommand == "GetStatus" then
+		PushStatusToUI()
+		PollStatus(false)
+	elseif sCommand == "RefreshRobotList" then
+		RefreshRobotList()
+	else
+		return false
+	end
+	return true
 end
+
+function ExecuteCommand(sCommand, tParams)
+	if sCommand == "LUA_ACTION" and tParams ~= nil then
+		HandleCommand(tParams.ACTION, tParams)
+		return
+	end
+	if not HandleCommand(sCommand, tParams) then
+		DebugPrint("unhandled command " .. tostring(sCommand))
+	end
+end
+
+-- Synchronous UI requests: the reply is delivered to the page's
+-- onDataToUi() callback, so always answer with the current status.
+function UIRequest(sCommand, tParams)
+	HandleCommand(sCommand, tParams)
+	return StatusXml()
+end
+
+function ReceivedFromProxy(idBinding, sCommand, tParams)
+	DebugPrint("proxy " .. tostring(sCommand) .. " on binding " .. tostring(idBinding))
+	-- With a web view, SELECT means "the user opened the Pool Robot page".
+	-- It must NOT start/stop the robot; just make sure the status is fresh.
+	if sCommand == "SELECT" then
+		PushStatusToUI()
+		PollStatus(false)
+	end
+end
+
+function RequireRobot()
+	if not HaveCredentials() then
+		ReportProblem("Enter the iAquaLink email and password in Composer")
+		return nil
+	end
+	local serial = GetSelectedSerial()
+	if serial == nil then
+		ReportProblem("No robot selected")
+		return nil
+	end
+	return serial
+end
+
+function ReportProblem(text)
+	gLastError = text
+	SetStatusText("Error: " .. text)
+	PushStatusToUI()
+end
+
+function CmdSetCleaning(start)
+	if RequireRobot() == nil then
+		return
+	end
+	local state = start and 1 or 0
+	QueueRobotCommands({
+		{ action = "setCleanerState", desired = { state = state }, confirmKey = "state", confirmValue = state },
+	}, start and "Starting..." or "Stopping...")
+end
+
+function CmdSetMode(value)
+	local code = ParseMode(value)
+	if code == nil then
+		ReportProblem("Unknown cleaning mode '" .. tostring(value) .. "'")
+		return
+	end
+	if RequireRobot() == nil then
+		return
+	end
+	gStatus.prCyc = code -- optimistic; the next status poll corrects it if the robot refused
+	QueueRobotCommands({
+		{ action = "setCleaningMode", desired = { prCyc = code }, confirmKey = "prCyc", confirmValue = code },
+	}, "Setting " .. MODES[code].name .. "...")
+end
+
+function StepMinutes()
+	local step = tonumber(gStatus.stepperAdjTime)
+	if step == nil or step <= 0 then
+		step = DEFAULT_STEP_MINUTES
+	end
+	return step
+end
+
+function CmdAdjustTime(direction)
+	local current = tonumber(gStatus.stepper) or 0
+	CmdSetExtraTime(current + direction * StepMinutes())
+end
+
+-- Sets the stepper (extra minutes added to the selected cycle). Values are
+-- rounded to the robot's step size and clamped to 0..MAX_EXTRA_MINUTES.
+-- Mirrors the app: a set message followed by a message clearing the
+-- desired stepper value.
+function CmdSetExtraTime(minutes)
+	minutes = tonumber(minutes)
+	if minutes == nil then
+		ReportProblem("Extra time must be a number of minutes")
+		return
+	end
+	if RequireRobot() == nil then
+		return
+	end
+	local step = StepMinutes()
+	minutes = math.floor(minutes / step + 0.5) * step
+	if minutes < 0 then minutes = 0 end
+	if minutes > MAX_EXTRA_MINUTES then minutes = MAX_EXTRA_MINUTES end
+	-- optimistic, so repeated Add/Reduce Time calls build on each other
+	gStatus.stepper = minutes
+	QueueRobotCommands({
+		{ action = "setCleaningMode", desired = { stepper = minutes }, confirmKey = "stepper", confirmValue = minutes },
+		{ action = "setCleaningMode", desired = { stepper = json.null } },
+	}, "Setting extra time to " .. tostring(minutes) .. " min...")
+end
+
+-- ===================== Login =====================
 
 function Login()
 	if gLoginTicket ~= nil then
-		return -- a login is already in flight; its result will be used
-	end
-
-	local email = Properties["Email"]
-	local password = Properties["Password"]
-	if email == nil or email == "" or password == nil or password == "" then
-		C4:UpdateProperty("Status", "Error: Email/Password not set")
 		return
 	end
-
+	if not HaveCredentials() then
+		ReportProblem("Enter the iAquaLink email and password in Composer")
+		gAfterLogin = {}
+		return
+	end
 	local headers = {
 		["User-Agent"] = USER_AGENT,
 		["Accept"] = "*/*",
 		["Content-Type"] = "application/json",
 	}
-	local body = json.encode({ email = email, password = password })
-
-	C4:UpdateProperty("Status", "Logging in...")
+	local body = json.encode({ email = Properties["Email"], password = Properties["Password"] })
+	SetStatusText("Logging in...")
 	gLoginTicket = C4:urlPost(LOGIN_URL, body, headers)
-	DebugPrint("Pool Robot: login request sent, ticket=" .. tostring(gLoginTicket))
+	DebugPrint("login request sent")
 end
 
--- Fetches the robot's current reported status (independent of the
--- start/stop websocket flow -- a plain HTTPS GET, no persistent
--- connection held open). Called on a timer (see RestartPolling) and
--- logs in first if needed.
-function PollStatus()
-	local serial = GetSelectedSerial()
-	if serial == nil or serial == "" then
-		DebugPrint("Pool Robot: skipping status poll, no robot selected")
-		return
-	end
-
-	if gIdToken == nil or gUserId == nil then
-		gPollAfterLogin = true
-		Login()
-		return
-	end
-
-	local headers = {
-		["User-Agent"] = USER_AGENT,
-		["Accept"] = "*/*",
-		["Authorization"] = "Bearer " .. gIdToken,
-	}
-	local url = string.format(STATUS_URL, serial)
-	gStatusTicket = C4:urlGet(url, headers)
-	DebugPrint("Pool Robot: status poll sent, ticket=" .. tostring(gStatusTicket))
+function LoginThen(what)
+	gAfterLogin[what] = true
+	Login()
 end
 
--- Global callback Director invokes when a C4:urlGet/C4:urlPost request
--- completes. Confirmed real signature (verified against actual driver
--- logs): (idTicket, strData, responseCode, tHeaders, errMsg) -- NOT the
--- (idTicket, strData, errMsg, responseCode, tHeaders) order some other
--- driver templates use for this same callback name.
+function IsLoggedIn()
+	return gIdToken ~= nil and gUserId ~= nil
+end
+
+function ForgetSession()
+	gIdToken, gUserId, gAuthToken = nil, nil, nil
+end
+
+-- Director's async HTTP callback: (idTicket, strData, responseCode, tHeaders, errMsg)
 function ReceivedAsync(idTicket, strData, responseCode, tHeaders, errMsg)
 	if idTicket == gLoginTicket then
+		gLoginTicket = nil
 		HandleLoginResponse(strData, responseCode, errMsg)
 	elseif idTicket == gStatusTicket then
+		gStatusTicket = nil
 		HandleStatusResponse(strData, responseCode, errMsg)
 	elseif idTicket == gDevicesTicket then
 		gDevicesTicket = nil
-		OnDevicesResponse(strData, responseCode, errMsg)
+		HandleDevicesResponse(strData, responseCode, errMsg)
 	end
 end
 
 function HandleLoginResponse(strData, responseCode, errMsg)
-	gLoginTicket = nil
+	local pending = gAfterLogin
+	gAfterLogin = {}
+
+	local function fail(text, detail)
+		DebugPrint(text .. " " .. tostring(detail))
+		gCmdQueue = {}
+		gBusyText = nil
+		ReportProblem(text)
+	end
 
 	if tonumber(responseCode) ~= 200 then
-		C4:UpdateProperty("Status", "Login failed (" .. tostring(responseCode) .. ")")
-		DebugPrint("Pool Robot: login failed, response code: " .. tostring(responseCode) ..
-			" err: " .. tostring(errMsg) .. " body: " .. tostring(strData))
-		gPollAfterLogin = false
-		gRefreshAfterLogin = false
-		return
+		return fail("Login failed (" .. tostring(responseCode) .. ")", errMsg)
 	end
-
-	local auth, _, decodeErr = json.decode(strData)
-	if auth == nil then
-		C4:UpdateProperty("Status", "Login response parse error")
-		DebugPrint("Pool Robot: could not parse login response (" ..
-			tostring(decodeErr) .. "): " .. tostring(strData))
-		gPollAfterLogin = false
-		gRefreshAfterLogin = false
-		return
+	local auth = json.decode(strData or "")
+	if type(auth) ~= "table" then
+		return fail("Login response could not be read", strData)
 	end
-
-	-- Confirmed real response shape: user id is top-level "id", and the
-	-- Cognito id token is nested at userPoolOAuth.IdToken.
 	local poolOAuth = auth.userPoolOAuth or auth.user_pool_oauth or {}
-	gIdToken = poolOAuth.IdToken or poolOAuth.id_token
-		or auth.id_token or auth.IdToken
-		or auth.authentication_token
+	gIdToken = poolOAuth.IdToken or poolOAuth.id_token or auth.id_token or auth.IdToken or auth.authentication_token
 	gUserId = auth.id or auth.userID or auth.user_id or auth.userId
 	gAuthToken = auth.authentication_token or auth.authenticationToken
-
 	if gIdToken == nil or gUserId == nil then
-		C4:UpdateProperty("Status", "Login response missing fields")
-		DebugPrint("Pool Robot: login response missing expected fields, raw body: " ..
-			tostring(strData))
-		gPollAfterLogin = false
-		gRefreshAfterLogin = false
-		return
+		ForgetSession()
+		return fail("Login response missing fields", strData)
 	end
 
-	C4:UpdateProperty("Status", "Logged in")
-
-	if gRefreshAfterLogin then
-		gRefreshAfterLogin = false
+	gLastError = nil
+	SetStatusText("Logged in")
+	if pending.devices then
 		FetchDevices()
 	end
-
-	if gPendingAction ~= nil then
-		ConnectAndSend(GetSelectedSerial(), gPendingAction)
+	if pending.commands and #gCmdQueue > 0 then
+		ConnectWebSocket()
 	end
-
-	if gPollAfterLogin then
-		gPollAfterLogin = false
-		PollStatus()
+	if pending.poll then
+		PollStatus(true)
 	end
 end
 
--- Parses a GET .../shadow response and syncs the Status property, the
--- Current State property, and the button icon from the robot's actual
--- reported state -- independent of whatever the websocket flow is doing.
+-- ===================== Status polling (HTTPS shadow) =====================
+
+-- force=false lets the UI ask for fresh data without hammering the API.
+function PollStatus(force)
+	local serial = GetSelectedSerial()
+	if serial == nil or not HaveCredentials() then
+		return
+	end
+	if not force and (Now() - gLastPollTime) < UI_REFRESH_MIN_SECONDS then
+		return
+	end
+	if gStatusTicket ~= nil then
+		return
+	end
+	if not IsLoggedIn() then
+		LoginThen("poll")
+		return
+	end
+	gLastPollTime = Now()
+	gStatusTicket = C4:urlGet(string.format(STATUS_URL, serial), {
+		["User-Agent"] = USER_AGENT,
+		["Accept"] = "*/*",
+		["Authorization"] = "Bearer " .. gIdToken,
+	})
+end
+
 function HandleStatusResponse(strData, responseCode, errMsg)
-	gStatusTicket = nil
-
-	if tonumber(responseCode) == 401 or tonumber(responseCode) == 403 then
-		-- token likely expired -- force a fresh login on the next poll
-		gIdToken, gUserId, gAuthToken = nil, nil, nil
+	local code = tonumber(responseCode)
+	if (code == 401 or code == 403) and not gStatusRetried then
+		gStatusRetried = true
+		ForgetSession()
+		LoginThen("poll")
+		return
 	end
+	gStatusRetried = false
 
-	if tonumber(responseCode) ~= 200 then
-		DebugPrint("Pool Robot: status poll failed, response code: " .. tostring(responseCode) ..
-			" err: " .. tostring(errMsg) .. " body: " .. tostring(strData))
+	if code ~= 200 then
+		DebugPrint("status poll failed: " .. tostring(responseCode) .. " " .. tostring(errMsg))
+		gLastError = "Couldn't reach iAquaLink (" .. tostring(responseCode) .. ")"
+		PushStatusToUI()
 		return
 	end
 
-	local shadow, _, decodeErr = json.decode(strData)
-	if shadow == nil then
-		DebugPrint("Pool Robot: could not parse status response (" ..
-			tostring(decodeErr) .. "): " .. tostring(strData))
+	local shadow = json.decode(strData or "")
+	local robot = type(shadow) == "table" and type(shadow.state) == "table"
+		and type(shadow.state.reported) == "table"
+		and type(shadow.state.reported.equipment) == "table"
+		and shadow.state.reported.equipment.robot
+	if type(robot) ~= "table" then
+		DebugPrint("status response missing equipment.robot: " .. tostring(strData))
 		return
 	end
-
-	local reported = shadow.state ~= nil and shadow.state.reported
-	local robot = reported ~= false and reported ~= nil and reported.equipment ~= nil
-		and reported.equipment.robot
-	local robotState = robot ~= false and robot ~= nil and robot.state
-
-	if robot ~= false and robot ~= nil then
-		UpdateCanister(robot.canister)
+	if gLastError ~= nil and string.find(gLastError, "iAquaLink", 1, true) then
+		gLastError = nil
 	end
-
-	if robotState == nil or robotState == false then
-		DebugPrint("Pool Robot: status response missing equipment.robot.state, raw body: " ..
-			tostring(strData))
-		return
-	end
-
-	DisplayState(robotState == 1)
-	C4:UpdateProperty("Status", (robotState == 1) and "Cleaning" or "Idle")
-	DebugPrint("Pool Robot: polled status, robot.state=" .. tostring(robotState))
+	ApplyRobotReport(robot)
 end
 
--- ===================== Canister =====================
+-- ===================== Status model =====================
 
--- equipment.robot.canister: 0 = OK, 1 = needs emptying (per community
--- reverse-engineering of VR/Vortex robots; not confirmed against every
--- model). Fires "Canister Full" / "Canister Emptied" only on a change.
+local REPORT_FIELDS = {
+	"state", "prCyc", "cycleStartTime", "durations", "stepper", "stepperAdjTime",
+	"canister", "errorState", "errorCode", "totalHours", "firstSmrtFlag",
+}
+
+-- Merges an equipment.robot report (from the shadow poll or a websocket
+-- message) into gStatus and publishes it everywhere.
+function ApplyRobotReport(robot)
+	if type(robot) ~= "table" then
+		return
+	end
+	for _, k in ipairs(REPORT_FIELDS) do
+		if robot[k] ~= nil and robot[k] ~= json.null then
+			gStatus[k] = robot[k]
+		end
+	end
+	if type(robot.sensors) == "table" and type(robot.sensors.sns_1) == "table" then
+		local t = robot.sensors.sns_1.val or robot.sensors.sns_1.state
+		if tonumber(t) ~= nil and tonumber(t) > 0 then
+			gStatus.temperature = tonumber(t)
+		end
+	end
+	gStatus.updated = Now()
+	gStatusKnown = true
+	UpdateCanister(robot.canister)
+	PublishStatus(true)
+end
+
+function IsActiveState(state)
+	return state == 1 or state == 3
+end
+
+-- Cycle length (minutes) for a mode from the robot's durations table.
+-- Before the robot has learned its Smart cycle, smartTim is 0 and the
+-- app uses firstSmartTim instead.
+function ModeMinutes(code)
+	local d = gStatus.durations
+	local m = MODES[code]
+	if type(d) ~= "table" or m == nil then
+		return nil
+	end
+	local minutes = tonumber(d[m.durationKey])
+	if code == 2 and (minutes == nil or minutes == 0) and tonumber(d.firstSmartTim) then
+		minutes = tonumber(d.firstSmartTim)
+	end
+	return minutes
+end
+
+function ComputeDerived()
+	local s = gStatus
+	local d = {}
+	d.state = tonumber(s.state)
+	d.stateText = gStatusKnown and (ROBOT_STATES[d.state] or ("State " .. tostring(s.state))) or "Unknown"
+	d.cleaning = IsActiveState(d.state)
+	d.mode = tonumber(s.prCyc)
+	d.modeName = d.mode ~= nil and MODES[d.mode] ~= nil and MODES[d.mode].name or ""
+	d.baseMinutes = d.mode ~= nil and ModeMinutes(d.mode) or nil
+	d.extraMinutes = tonumber(s.stepper) or 0
+	d.stepMinutes = StepMinutes()
+	d.totalMinutes = d.baseMinutes ~= nil and (d.baseMinutes + d.extraMinutes) or nil
+	d.cycleStart = tonumber(s.cycleStartTime) or 0
+	d.endEpoch = 0
+	d.remainingMinutes = 0
+	if d.cycleStart > 0 and d.totalMinutes ~= nil then
+		d.endEpoch = d.cycleStart + d.totalMinutes * 60
+		if d.cleaning and d.endEpoch > Now() then
+			d.remainingMinutes = math.ceil((d.endEpoch - Now()) / 60)
+		end
+	end
+	d.errorState = tonumber(s.errorState) or 0
+	d.errorCode = tonumber(s.errorCode) or 0
+	return d
+end
+
+-- Pushes the current status to properties, variables, icon, events and
+-- the web UI. fireEvents=false is used by the local countdown tick.
+function PublishStatus(fireEvents)
+	local d = ComputeDerived()
+
+	C4:UpdateProperty("Current State", d.stateText)
+	C4:UpdateProperty("Cleaning Mode", d.modeName ~= "" and d.modeName or "Unknown")
+	C4:UpdateProperty("Cycle Time", d.totalMinutes ~= nil
+		and string.format("%d min (%d + %d extra)", d.totalMinutes, d.baseMinutes, d.extraMinutes) or "Unknown")
+	C4:UpdateProperty("Time Remaining", d.cleaning and (tostring(d.remainingMinutes) .. " min") or "-")
+	C4:UpdateProperty("Error", d.errorState ~= 0 and ("Code " .. tostring(d.errorState)) or "None")
+
+	C4:SetVariable("ROBOT_STATE", d.stateText)
+	C4:SetVariable("IS_CLEANING", d.cleaning and "1" or "0")
+	C4:SetVariable("CLEANING_MODE", d.modeName)
+	C4:SetVariable("TIME_REMAINING", tostring(d.remainingMinutes))
+
+	SetIcon(d.cleaning)
+	if gBusyText == nil and gLastError == nil then
+		SetStatusText(d.stateText)
+	end
+
+	if fireEvents and d.state ~= nil then
+		if gPrevState ~= nil and IsActiveState(d.state) ~= IsActiveState(gPrevState) then
+			C4:FireEvent(IsActiveState(d.state) and "Cleaning Started" or "Cleaning Stopped")
+		end
+		gPrevState = d.state
+		if gPrevError ~= nil and d.errorState ~= 0 and gPrevError == 0 then
+			C4:FireEvent("Robot Error")
+		end
+		gPrevError = d.errorState
+	end
+
+	PushStatusToUI(d)
+end
+
+function SetIcon(cleaning)
+	C4:SendToProxy(PROXY_BINDING, "ICON_CHANGED", {
+		icon = cleaning and "Selected" or "Default",
+		icon_description = cleaning and "Cleaning" or "Idle",
+	})
+end
+
+-- equipment.robot.canister: 0 = OK, 1 = needs emptying (community
+-- reverse-engineering of VR robots). Events fire only on a change.
 function UpdateCanister(value)
 	local n = tonumber(value)
 	if n == nil then
-		return -- field not present for this robot/message
+		return
 	end
 	local isFull = n ~= 0
 	C4:UpdateProperty("Canister", isFull and "Full" or "OK")
-	DebugPrint("Pool Robot: canister=" .. tostring(value))
-
+	C4:SetVariable("CANISTER_FULL", isFull and "1" or "0")
 	if isFull == gCanisterFull then
 		return
 	end
 	local wasKnown = gCanisterFull ~= nil
 	gCanisterFull = isFull
 	PersistData["CanisterFull"] = isFull
-
 	if isFull then
 		C4:FireEvent("Canister Full")
 	elseif wasKnown then
@@ -498,13 +754,67 @@ function UpdateCanister(value)
 	end
 end
 
+-- ===================== Web UI =====================
+
+function BuildUiStatus(d)
+	d = d or ComputeDerived()
+	local modes = {}
+	for _, code in ipairs(MODE_ORDER) do
+		table.insert(modes, { id = code, name = MODES[code].name, minutes = ModeMinutes(code) })
+	end
+	local canister = "Unknown"
+	if gCanisterFull ~= nil then
+		canister = gCanisterFull and "Full" or "OK"
+	end
+	local configured = HaveCredentials() and GetSelectedSerial() ~= nil
+	return {
+		v = 1,
+		theme = string.lower(Properties["UI Theme"] or "Auto"),
+		configured = configured,
+		known = gStatusKnown,
+		robot = GetSelectedLabel(),
+		state = d.state,
+		stateText = d.stateText,
+		cleaning = d.cleaning,
+		mode = d.mode,
+		modeName = d.modeName,
+		modes = modes,
+		baseMinutes = d.baseMinutes,
+		extraMinutes = d.extraMinutes,
+		stepMinutes = d.stepMinutes,
+		maxExtraMinutes = MAX_EXTRA_MINUTES,
+		totalMinutes = d.totalMinutes,
+		cycleStart = d.cycleStart,
+		endEpoch = d.endEpoch,
+		remainingMinutes = d.remainingMinutes,
+		canister = canister,
+		errorState = d.errorState,
+		errorCode = d.errorCode,
+		temperature = gStatus.temperature,
+		totalHours = tonumber(gStatus.totalHours),
+		busy = gBusyText ~= nil,
+		busyText = gBusyText or "",
+		problem = gLastError or "",
+		updated = gStatus.updated or 0,
+		now = Now(),
+	}
+end
+
+-- The page receives this as JSON (Broker converts DataToUI XML to JSON);
+-- the status itself is a JSON string inside one element so the page
+-- doesn't depend on how Broker maps nested XML.
+function StatusXml(d)
+	return "<pool_robot>" .. XmlEscape(json.encode(BuildUiStatus(d))) .. "</pool_robot>"
+end
+
+function PushStatusToUI(d)
+	C4:SendDataToUI(StatusXml(d))
+end
+
 -- ===================== Robot list (dropdown) =====================
 
--- Builds the dropdown label for a device: "Name (SERIAL)", or just the
--- serial when the device has no name. Commas are stripped because the
--- property list is comma-separated.
 function MakeRobotLabel(name, serial)
-	name = tostring(name or ""):gsub(",", " "):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+	name = Trim(tostring(name or ""):gsub(",", " "):gsub("%s+", " "))
 	if name == "" or name == serial then
 		return serial
 	end
@@ -524,20 +834,19 @@ function SetSelectedRobot(label, serial)
 	PersistData["RobotLabel"] = label
 	C4:UpdateProperty("Robot Serial", serial)
 	if serial ~= gWsSerial then
-		gWsSerial = nil -- next command authorizes against the new robot
+		gWsSerial = nil
 	end
 end
 
 function RefreshRobotList()
 	if not HaveCredentials() then
-		C4:UpdateProperty("Status", "Error: Email/Password not set")
+		ReportProblem("Enter the iAquaLink email and password in Composer")
 		return
 	end
 	if gAuthToken ~= nil and gUserId ~= nil then
 		FetchDevices()
 	else
-		gRefreshAfterLogin = true
-		Login()
+		LoginThen("devices")
 	end
 end
 
@@ -545,47 +854,35 @@ function FetchDevices()
 	if gDevicesTicket ~= nil then
 		return
 	end
-	local url = DEVICES_URL ..
-		"?api_key=" .. API_KEY ..
+	local url = DEVICES_URL .. "?api_key=" .. API_KEY ..
 		"&authentication_token=" .. tostring(gAuthToken) ..
 		"&user_id=" .. tostring(gUserId)
-	local headers = {
-		["User-Agent"] = USER_AGENT,
-		["Accept"] = "application/json",
-	}
-	C4:UpdateProperty("Status", "Loading robot list...")
-	gDevicesTicket = C4:urlGet(url, headers)
-	DebugPrint("Pool Robot: device list request sent, ticket=" .. tostring(gDevicesTicket))
+	SetStatusText("Loading robot list...")
+	gDevicesTicket = C4:urlGet(url, { ["User-Agent"] = USER_AGENT, ["Accept"] = "application/json" })
 end
 
-function OnDevicesResponse(strData, responseCode, errMsg)
+function HandleDevicesResponse(strData, responseCode, errMsg)
 	local code = tonumber(responseCode)
-
 	if (code == 401 or code == 403) and not gDevicesRetried then
-		-- token expired: log in again once and retry
-		DebugPrint("Pool Robot: device list returned " .. tostring(code) .. ", re-logging in")
 		gDevicesRetried = true
-		gIdToken, gUserId, gAuthToken = nil, nil, nil
-		gRefreshAfterLogin = true
-		Login()
+		ForgetSession()
+		LoginThen("devices")
 		return
 	end
 	gDevicesRetried = false
 
 	if code ~= 200 then
-		C4:UpdateProperty("Status", "Robot list failed (" .. tostring(responseCode) .. ")")
-		DebugPrint("Pool Robot: device list failed, code=" .. tostring(responseCode) ..
-			" err=" .. tostring(errMsg) .. " body=" .. tostring(strData))
+		SetStatusText("Robot list failed (" .. tostring(responseCode) .. ")")
+		DebugPrint("device list failed: " .. tostring(errMsg) .. " " .. tostring(strData))
 		return
 	end
 
-	local data = json.decode(strData)
+	local data = json.decode(strData or "")
 	if type(data) == "table" and data[1] == nil and type(data.devices) == "table" then
 		data = data.devices
 	end
 	if type(data) ~= "table" then
-		C4:UpdateProperty("Status", "Robot list parse error")
-		DebugPrint("Pool Robot: could not parse device list: " .. tostring(strData))
+		SetStatusText("Robot list parse error")
 		return
 	end
 
@@ -594,10 +891,8 @@ function OnDevicesResponse(strData, responseCode, errMsg)
 	for _, dev in ipairs(data) do
 		local serial = dev.serial_number or dev.serialNumber or dev.serial
 		local name = dev.name or ""
-		DebugPrint("Pool Robot: device name=" .. tostring(name) ..
-			" type=" .. tostring(dev.device_type) .. " serial=" .. tostring(serial))
-		local nameKey = string.lower(tostring(name)):gsub("^%s+", ""):gsub("%s+$", "")
-		if serial ~= nil and serial ~= "" and not EXCLUDED_DEVICE_NAMES[nameKey] then
+		DebugPrint("device name=" .. tostring(name) .. " type=" .. tostring(dev.device_type) .. " serial=" .. tostring(serial))
+		if serial ~= nil and serial ~= "" and not EXCLUDED_DEVICE_NAMES[string.lower(Trim(name))] then
 			serial = tostring(serial)
 			local label = MakeRobotLabel(name, serial)
 			gRobotLabels[label] = serial
@@ -607,12 +902,10 @@ function OnDevicesResponse(strData, responseCode, errMsg)
 
 	if #labels == 0 then
 		C4:UpdatePropertyList("Robot", NO_ROBOTS_ITEM, NO_ROBOTS_ITEM)
-		C4:UpdateProperty("Status", "No robots found on account")
+		SetStatusText("No robots found on account")
 		return
 	end
 
-	-- Keep the current selection if it's still on the account; otherwise
-	-- pick the first robot (common case: only one robot on the account).
 	local current = GetSelectedSerial()
 	local selected = labels[1]
 	for _, label in ipairs(labels) do
@@ -620,73 +913,165 @@ function OnDevicesResponse(strData, responseCode, errMsg)
 			selected = label
 		end
 	end
-
 	C4:UpdatePropertyList("Robot", table.concat(labels, ","), selected)
 	C4:UpdateProperty("Robot", selected)
 	SetSelectedRobot(selected, gRobotLabels[selected])
-	C4:UpdateProperty("Status", "Found " .. tostring(#labels) .. " robot(s)")
+	SetStatusText("Found " .. tostring(#labels) .. " robot(s)")
 	if gRobotLabels[selected] ~= current then
-		PollStatus()
+		gStatus, gStatusKnown, gPrevState, gPrevError = {}, false, nil, nil
+		PollStatus(true)
+	else
+		PushStatusToUI()
 	end
+end
+
+-- ===================== Robot command queue (websocket) =====================
+-- Commands are queued, then one websocket session is opened: connect ->
+-- upgrade -> authorize -> wait for the robot's reported state -> send each
+-- queued message, waiting for the cloud to echo it (or a short delay for
+-- messages that get no echo) -> close. Nothing is left open.
+
+function QueueRobotCommands(list, busyText)
+	for _, c in ipairs(list) do
+		table.insert(gCmdQueue, c)
+	end
+	gBusyText = busyText
+	gLastError = nil
+	SetStatusText(busyText)
+	PushStatusToUI()
+
+	if gInFlight ~= nil or gStepTimerId ~= nil then
+		return -- a session is mid-flight; the queue drains in order
+	end
+	if gWsConnected and gWsHandshakeDone and gWsAuthorized then
+		SendNextCommand()
+		return
+	end
+	if not IsLoggedIn() then
+		LoginThen("commands")
+		return
+	end
+	ConnectWebSocket()
+end
+
+function ConnectWebSocket()
+	local serial = GetSelectedSerial()
+	if serial == nil then
+		return
+	end
+	gWsSerial = serial
+	if gWsConnected and gWsHandshakeDone then
+		gWsAuthorized = false
+		SendAuthorize(serial)
+		return
+	end
+	if gWsConnected then
+		return -- handshake in progress
+	end
+	SetStatusText(gBusyText or "Connecting...")
+	C4:NetConnect(NET_BINDING, WS_PORT)
+	ArmStepTimer(COMMAND_ACK_TIMEOUT * 2) -- overall guard for connect + authorize
+end
+
+function ArmStepTimer(seconds)
+	if gStepTimerId ~= nil then
+		gStepTimerId = C4:KillTimer(gStepTimerId)
+	end
+	gStepTimerId = C4:AddTimer(seconds, "SECONDS", false)
+end
+
+function SendNextCommand()
+	local cmd = table.remove(gCmdQueue, 1)
+	if cmd == nil then
+		FinishCommands()
+		return
+	end
+	gInFlight = cmd
+	SendWsMessage(json.encode({
+		action = cmd.action,
+		version = 1,
+		namespace = "vr",
+		payload = {
+			state = { desired = { equipment = { robot = cmd.desired } } },
+			clientToken = MakeClientToken(),
+		},
+		service = "StateController",
+		target = gWsSerial,
+	}))
+	DebugPrint("sent " .. cmd.action .. " " .. json.encode(cmd.desired))
+	ArmStepTimer(cmd.confirmKey ~= nil and COMMAND_ACK_TIMEOUT or UNCONFIRMED_STEP_DELAY)
+end
+
+-- confirmed=true: the cloud echoed the command. false: the step timer
+-- expired (either no echo expected, or the echo never came).
+function OnCommandStepDone(confirmed)
+	if gStepTimerId ~= nil then
+		gStepTimerId = C4:KillTimer(gStepTimerId)
+	end
+	if gInFlight == nil then
+		-- timed out before authorization completed
+		if not gWsAuthorized and #gCmdQueue > 0 then
+			DebugPrint("timed out connecting to the robot")
+			gCmdQueue = {}
+			gBusyText = nil
+			CloseWebSocket()
+			ReportProblem("Robot didn't respond - check it in the iAquaLink app")
+		end
+		return
+	end
+	if not confirmed and gInFlight.confirmKey ~= nil then
+		DebugPrint("no confirmation for " .. gInFlight.action)
+		gLastError = "Command sent but not confirmed - the robot may be offline"
+	end
+	gInFlight = nil
+	SendNextCommand()
+end
+
+function FinishCommands()
+	gBusyText = nil
+	CloseWebSocket()
+	if gLastError ~= nil then
+		SetStatusText("Error: " .. gLastError)
+	end
+	PublishStatus(true)
+	if gPostCmdTimerId ~= nil then
+		gPostCmdTimerId = C4:KillTimer(gPostCmdTimerId)
+	end
+	gPostCmdTimerId = C4:AddTimer(POST_COMMAND_POLL_DELAY, "SECONDS", false)
 end
 
 -- ===================== WebSocket session =====================
 
-function ConnectAndSend(serial, state)
-	gWsSerial = serial
-	gPendingAction = state
-
-	DebugPrint("Pool Robot: ConnectAndSend serial=" .. tostring(serial) ..
-		" state=" .. tostring(state) ..
-		" gWsConnected=" .. tostring(gWsConnected) ..
-		" gWsHandshakeDone=" .. tostring(gWsHandshakeDone))
-
-	if gWsConnected and gWsHandshakeDone then
-		gWsAuthorized = false
-		SendAuthorize(serial)
-	else
-		C4:UpdateProperty("Status", "Connecting...")
-		C4:NetConnect(NET_BINDING, WS_PORT)
-		DebugPrint("Pool Robot: C4:NetConnect called for " .. WS_HOST .. ":" .. tostring(WS_PORT))
-	end
-end
-
--- Global callback for TCP/TLS connection state changes.
 function OnConnectionStatusChanged(idBinding, nPort, strStatus)
-	DebugPrint("Pool Robot: OnConnectionStatusChanged idBinding=" .. tostring(idBinding) ..
-		" nPort=" .. tostring(nPort) .. " strStatus=" .. tostring(strStatus))
-
 	if idBinding ~= NET_BINDING then
 		return
 	end
-
+	DebugPrint("websocket connection " .. tostring(strStatus))
 	gWsConnected = (strStatus == "ONLINE")
-
+	gWsHandshakeDone = false
+	gWsAuthorized = false
+	gWsFragment = nil
+	gWsBuffer = ""
 	if gWsConnected then
-		gWsHandshakeDone = false
-		gWsAuthorized = false
-		gWsBuffer = ""
 		SendWsHandshake()
-	else
-		gWsHandshakeDone = false
-		gWsAuthorized = false
-		gWsFragment = nil
-		gSentState = nil
-		if gCloseTimerId ~= nil then
-			gCloseTimerId = C4:KillTimer(gCloseTimerId)
+	elseif gInFlight ~= nil or #gCmdQueue > 0 then
+		gInFlight = nil
+		gCmdQueue = {}
+		gBusyText = nil
+		if gStepTimerId ~= nil then
+			gStepTimerId = C4:KillTimer(gStepTimerId)
 		end
-		C4:UpdateProperty("Status", "Disconnected")
+		ReportProblem("Connection to iAquaLink closed before the command finished")
 	end
 end
 
 function SendWsHandshake()
 	local keyBytes = ""
-	for i = 1, 16 do
+	for _ = 1, 16 do
 		keyBytes = keyBytes .. string.char(math.random(0, 255))
 	end
 	gWsKey = C4:Base64Encode(keyBytes)
-
-	local reqLines = {
+	local req = table.concat({
 		"GET " .. WS_PATH .. " HTTP/1.1",
 		"Host: " .. WS_HOST,
 		"Upgrade: websocket",
@@ -695,22 +1080,15 @@ function SendWsHandshake()
 		"Sec-WebSocket-Version: 13",
 		"Authorization: Bearer " .. tostring(gIdToken),
 		"User-Agent: " .. USER_AGENT,
-	}
-	local reqStr = table.concat(reqLines, "\r\n") .. "\r\n\r\n"
-	DebugPrint("Pool Robot: sending WS handshake, key=" .. tostring(gWsKey))
-	C4:SendToNetwork(NET_BINDING, WS_PORT, reqStr)
+	}, "\r\n") .. "\r\n\r\n"
+	C4:SendToNetwork(NET_BINDING, WS_PORT, req)
 end
 
--- Global callback for inbound bytes on the raw TCP/TLS connection.
 function ReceivedFromNetwork(idBinding, nPort, strData)
 	if idBinding ~= NET_BINDING then
 		return
 	end
-
-	DebugPrint("Pool Robot: ReceivedFromNetwork " .. tostring(string.len(strData)) .. " bytes, handshakeDone=" .. tostring(gWsHandshakeDone))
-
 	gWsBuffer = gWsBuffer .. strData
-
 	if not gWsHandshakeDone then
 		ParseHandshakeResponse()
 	else
@@ -721,9 +1099,8 @@ end
 function ParseHandshakeResponse()
 	local headerEnd = string.find(gWsBuffer, "\r\n\r\n", 1, true)
 	if headerEnd == nil then
-		return -- wait for more data
+		return
 	end
-
 	local headerBlock = string.sub(gWsBuffer, 1, headerEnd - 1)
 	gWsBuffer = string.sub(gWsBuffer, headerEnd + 4)
 
@@ -731,28 +1108,28 @@ function ParseHandshakeResponse()
 	for line in string.gmatch(headerBlock, "([^\r\n]+)") do
 		local k, v = string.match(line, "^([%w%-]+):%s*(.+)$")
 		if k ~= nil and string.lower(k) == "sec-websocket-accept" then
-			acceptKey = v
+			acceptKey = Trim(v)
 		end
 	end
-
 	local expected = C4:Hash("sha1", gWsKey .. "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
 		{ ["return_encoding"] = "BASE64" })
 
-	DebugPrint("Pool Robot: WS handshake response, acceptKey=" .. tostring(acceptKey) ..
-		" expected=" .. tostring(expected))
-
 	if acceptKey ~= nil and acceptKey == expected then
 		gWsHandshakeDone = true
-		C4:UpdateProperty("Status", "Connected")
 		gWsAuthorized = false
-		DebugPrint("Pool Robot: WS handshake OK, sending authorize for " .. tostring(gWsSerial))
 		SendAuthorize(gWsSerial)
 		if string.len(gWsBuffer) > 0 then
 			ParseWsFrames()
 		end
 	else
-		DebugPrint("Pool Robot: websocket handshake failed, headers: " .. headerBlock)
-		C4:UpdateProperty("Status", "Handshake failed")
+		DebugPrint("websocket handshake failed: " .. headerBlock)
+		-- most often an expired session: log in fresh next time
+		ForgetSession()
+		gCmdQueue = {}
+		gInFlight = nil
+		gBusyText = nil
+		CloseWebSocket()
+		ReportProblem("iAquaLink rejected the connection - try again")
 	end
 end
 
@@ -771,132 +1148,81 @@ function MakeClientToken()
 	local chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 	local function rand22()
 		local out = {}
-		for i = 1, 22 do
+		for _ = 1, 22 do
 			local n = math.random(1, string.len(chars))
-			table.insert(out, string.sub(chars, n, n))
+			out[#out + 1] = string.sub(chars, n, n)
 		end
 		return table.concat(out)
 	end
 	return tostring(gUserId) .. "|" .. rand22() .. "|" .. rand22()
 end
 
-function SendSetCleanerState(serial, state)
-	SendWsMessage(json.encode({
-		action = "setCleanerState",
-		version = 1,
-		namespace = "vr",
-		payload = {
-			state = { desired = { equipment = { robot = { state = state } } } },
-			clientToken = MakeClientToken(),
-		},
-		service = "StateController",
-		target = serial,
-	}))
-	C4:UpdateProperty("Status", (state == 1 and "Start" or "Stop") .. " command sent")
-
-	gSentState = state
-
-	-- The websocket only needs to stay open long enough to see the
-	-- server echo our desired state back. Rather than leave the TLS
-	-- connection sitting open indefinitely, force-close it a few
-	-- seconds after sending in case that confirmation is slow or never
-	-- arrives (OnWsMessage below closes it immediately on confirmation).
-	if gCloseTimerId ~= nil then
-		gCloseTimerId = C4:KillTimer(gCloseTimerId)
-	end
-	gCloseTimerId = C4:AddTimer(8, "SECONDS", false)
-end
-
--- Global callback for Control4 timers (C4:AddTimer).
-function OnTimerExpired(idTimer)
-	if idTimer == gCloseTimerId then
-		gCloseTimerId = nil
-		DebugPrint("Pool Robot: closing websocket (timed out waiting for ack)")
-		CloseWebSocket()
-	elseif idTimer == gPollTimerId then
-		DebugPrint("Pool Robot: polling status (timer)")
-		PollStatus()
-	end
-end
-
--- Sends a WS close frame as a courtesy, then tears down the underlying
--- TCP/TLS connection and resets session state so it's fully closed
--- rather than left open and idle.
 function CloseWebSocket()
+	if gStepTimerId ~= nil then
+		gStepTimerId = C4:KillTimer(gStepTimerId)
+	end
 	if gWsConnected then
 		local mask = { math.random(0, 255), math.random(0, 255), math.random(0, 255), math.random(0, 255) }
-		local pkt = string.char(0x88, BOr(0, 0x80)) ..
-			string.char(mask[1], mask[2], mask[3], mask[4])
-		C4:SendToNetwork(NET_BINDING, WS_PORT, pkt)
+		C4:SendToNetwork(NET_BINDING, WS_PORT,
+			string.char(0x88, 0x80, mask[1], mask[2], mask[3], mask[4]))
+		C4:NetDisconnect(NET_BINDING, WS_PORT)
 	end
-
-	C4:NetDisconnect(NET_BINDING, WS_PORT)
-
 	gWsConnected = false
 	gWsHandshakeDone = false
 	gWsAuthorized = false
 	gWsFragment = nil
 	gWsBuffer = ""
-	gSentState = nil
-
-	if gCloseTimerId ~= nil then
-		gCloseTimerId = C4:KillTimer(gCloseTimerId)
-	end
-
-	C4:UpdateProperty("Status", "Idle")
+	gInFlight = nil
 end
 
--- Handles every text frame on the websocket: the first payload for our
--- target serial after "authorize" triggers the queued state command
--- (mirroring the app waiting for the device's current reported state
--- before issuing any command); later messages are checked for the
--- server echoing our desired state back, confirming it was accepted --
--- at which point the websocket is closed rather than left open.
+-- Pulls equipment.robot out of the shapes the socket uses for reports:
+--   payload.robot.state.reported.equipment.robot   (reply to authorize)
+--   payload.state.reported.equipment.robot         (state updates)
+function ExtractReported(payload, which)
+	if type(payload) ~= "table" then
+		return nil
+	end
+	local state = payload.state
+	if type(payload.robot) == "table" and type(payload.robot.state) == "table" then
+		state = payload.robot.state
+	end
+	local block = type(state) == "table" and state[which]
+	if type(block) == "table" and type(block.equipment) == "table" and type(block.equipment.robot) == "table" then
+		return block.equipment.robot
+	end
+	return nil
+end
+
 function OnWsMessage(strData)
-	DebugPrint("Pool Robot: WS message (" .. tostring(string.len(strData)) .. " bytes): " ..
-		string.sub(strData, 1, 300))
+	DebugPrint("ws message: " .. string.sub(strData, 1, 300))
 	local msg = json.decode(strData)
-	if msg == nil or msg.target ~= gWsSerial then
+	if type(msg) ~= "table" or msg.target ~= gWsSerial then
 		return
 	end
 
-	if not gWsAuthorized and msg.payload ~= nil then
-		gWsAuthorized = true
+	local reported = ExtractReported(msg.payload, "reported")
+	if reported ~= nil then
+		ApplyRobotReport(reported)
+	end
 
-		-- Sync our toggle state from the robot's actual reported state
-		-- (not just what we last commanded) so the icon reflects reality
-		-- after a driver reload or a change made from the iAquaLink app.
-		local robot = msg.payload.robot
-		local reportedState = robot ~= nil and robot.state ~= nil and robot.state.reported
-		local reportedRobotState = reportedState ~= false and reportedState ~= nil
-			and reportedState.equipment ~= nil and reportedState.equipment.robot ~= nil
-			and reportedState.equipment.robot.state
-		if reportedRobotState ~= nil and reportedRobotState ~= false then
-			DisplayState(reportedRobotState == 1)
-		end
-		if reportedState ~= false and reportedState ~= nil
-			and reportedState.equipment ~= nil and reportedState.equipment.robot ~= nil then
-			UpdateCanister(reportedState.equipment.robot.canister)
-		end
-
-		if gPendingAction ~= nil then
-			local state = gPendingAction
-			gPendingAction = nil
-			SendSetCleanerState(gWsSerial, state)
+	if not gWsAuthorized then
+		if msg.payload ~= nil then
+			gWsAuthorized = true
+			if gStepTimerId ~= nil then
+				gStepTimerId = C4:KillTimer(gStepTimerId)
+			end
+			SendNextCommand()
 		end
 		return
 	end
 
-	local desired = msg.payload ~= nil and msg.payload.state ~= nil and msg.payload.state.desired
-	local robotState = desired ~= false and desired ~= nil and desired.equipment ~= nil
-		and desired.equipment.robot ~= nil and desired.equipment.robot.state
-	if robotState ~= nil and robotState ~= false then
-		C4:UpdateProperty("Status", "Robot state = " .. tostring(robotState))
-		if gSentState ~= nil and robotState == gSentState then
-			DisplayState(robotState == 1)
-			DebugPrint("Pool Robot: command confirmed, closing websocket")
-			CloseWebSocket()
-		end
+	local desired = ExtractReported(msg.payload, "desired")
+	if gInFlight ~= nil and gInFlight.confirmKey ~= nil and desired ~= nil
+		and desired[gInFlight.confirmKey] == gInFlight.confirmValue then
+		-- optimistic local update so the UI reflects the change now
+		gStatus[gInFlight.confirmKey] = gInFlight.confirmValue
+		DebugPrint("confirmed " .. gInFlight.action)
+		OnCommandStepDone(true)
 	end
 end
 

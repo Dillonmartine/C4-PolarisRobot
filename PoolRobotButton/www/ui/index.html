@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html class="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Pool Robot</title>
+<!--
+  Pool Robot experience UI. Everything is inline (no external files) so it
+  renders the same on local touchscreens and in the remote mobile app.
+  Written for old embedded browsers (T3 = Chrome 30): ES5 only, no CSS
+  variables, no grid, no flex gap.
+-->
+<style>
+/*
+  Styled after the Control4 X4 app: flat, neutral surfaces, large rounded
+  cards, sentence-case headings, and an inverted (light-on-dark / dark-on-
+  light) treatment for the active choice. Two themes, chosen by the body
+  class "dark" or "light" (no CSS variables: T3 touchscreens run Chrome 30).
+*/
+html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+#app { -webkit-transform-origin: 0 0; transform-origin: 0 0; }
+* { box-sizing: border-box; -webkit-box-sizing: border-box; }
+body {
+	font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+	font-weight: 400;
+	-webkit-font-smoothing: antialiased;
+	-webkit-user-select: none; user-select: none;
+	-webkit-tap-highlight-color: rgba(0,0,0,0);
+	overflow-x: hidden;
+}
+button { font-family: inherit; color: inherit; border: 0; outline: none; cursor: pointer; background: none; }
+button[disabled] { opacity: .35; cursor: default; }
+
+.wrap { padding: 22px 24px 24px; max-width: 1200px; margin: 0 auto; }
+
+/* ---------- layout ---------- */
+.hdr { display: -webkit-flex; display: flex; -webkit-align-items: center; align-items: center; margin-bottom: 20px; }
+.hdr .title { -webkit-flex: 1; flex: 1; min-width: 0; }
+.hdr h1 { margin: 0; font-size: 30px; font-weight: 600; letter-spacing: -.3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hdr .sub { font-size: 15px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pill { display: inline-block; padding: 8px 14px 8px 12px; border-radius: 18px; font-size: 15px; font-weight: 500; margin-left: 12px; white-space: nowrap; }
+.pill .dot { display: inline-block; width: 8px; height: 8px; border-radius: 4px; margin-right: 8px; vertical-align: 1px; }
+.iconbtn { width: 44px; height: 44px; border-radius: 22px; margin-left: 10px; padding: 0; }
+.iconbtn svg { width: 22px; height: 22px; display: block; margin: 0 auto; }
+.iconbtn.spin svg { -webkit-animation: spin 1s linear infinite; animation: spin 1s linear infinite; }
+
+.cols { display: -webkit-flex; display: flex; -webkit-align-items: stretch; align-items: stretch; }
+.colL { width: 42%; padding-right: 8px; display: -webkit-flex; display: flex; }
+.colR { width: 58%; padding-left: 8px; }
+.card { border-radius: 20px; padding: 18px 20px 20px; margin-bottom: 16px; }
+.colL .card { -webkit-flex: 1; flex: 1; text-align: center; display: -webkit-flex; display: flex; -webkit-flex-direction: column; flex-direction: column; -webkit-justify-content: center; justify-content: center; }
+.label { font-size: 17px; font-weight: 600; margin: 0 0 14px; }
+
+/* ring */
+.ring { position: relative; width: 250px; height: 250px; margin: 4px auto 22px; }
+.ring svg.dial { position: absolute; left: 0; top: 0; width: 250px; height: 250px; -webkit-transform: rotate(-90deg); transform: rotate(-90deg); }
+.ring .track, .ring .prog { fill: none; stroke-width: 10; }
+.ring .prog { stroke-linecap: round; -webkit-transition: stroke-dashoffset .6s; transition: stroke-dashoffset .6s; }
+.ring .center { position: absolute; left: 0; right: 0; top: 50%; -webkit-transform: translateY(-50%); transform: translateY(-50%); }
+.ring .big { font-size: 54px; font-weight: 300; line-height: 1; letter-spacing: -1px; }
+.ring .small { font-size: 16px; margin-top: 8px; }
+.ring .robot { width: 72px; height: 72px; margin: 0 auto 8px; display: block; }
+.robot .ln { fill: none; stroke-width: 3; stroke-linecap: round; }
+
+.mainbtn { display: block; width: 100%; max-width: 320px; margin: 0 auto; height: 60px; border-radius: 30px; font-size: 19px; font-weight: 600; }
+.mainbtn { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 18px; }
+.mainbtn:active { opacity: .75; }
+.endsat { font-size: 15px; margin-top: 12px; min-height: 18px; }
+
+/* modes */
+.modes { display: -webkit-flex; display: flex; -webkit-flex-wrap: wrap; flex-wrap: wrap; margin: -5px; }
+.modecell { width: 50%; padding: 5px; }
+.mode { width: 100%; min-height: 84px; border-radius: 16px; text-align: left; padding: 13px 15px; position: relative; }
+.mode .mname { font-size: 17px; font-weight: 600; display: block; padding-right: 22px; }
+.mode .mtime { font-size: 14px; display: block; margin-top: 6px; }
+.mode .check { position: absolute; right: 12px; top: 13px; width: 18px; height: 18px; display: none; }
+.mode.sel .check { display: block; }
+.mode:active { opacity: .8; }
+
+/* time */
+.timerow { display: -webkit-flex; display: flex; -webkit-align-items: center; align-items: center; }
+.stepbtn { width: 60px; height: 60px; border-radius: 30px; font-size: 30px; line-height: 60px; padding: 0; font-weight: 400; }
+.stepbtn:active { opacity: .7; }
+.timeval { -webkit-flex: 1; flex: 1; text-align: center; }
+.timeval .tv { font-size: 40px; font-weight: 300; line-height: 1.1; letter-spacing: -.5px; }
+.timeval .tl { font-size: 15px; margin-top: 4px; }
+.breakdown { display: -webkit-flex; display: flex; margin-top: 18px; padding-top: 14px; }
+.breakdown div { -webkit-flex: 1; flex: 1; text-align: center; font-size: 13px; }
+.breakdown b { display: block; font-weight: 600; font-size: 18px; margin-bottom: 3px; }
+
+/* details */
+.details { display: -webkit-flex; display: flex; }
+.details .d { -webkit-flex: 1; flex: 1; text-align: center; padding: 0 4px; }
+.details .dv { font-size: 19px; font-weight: 600; }
+.details .dl { font-size: 13px; margin-top: 4px; }
+
+.banner { border-radius: 14px; padding: 13px 16px; margin-bottom: 16px; font-size: 15px; font-weight: 500; display: none; }
+.banner.show { display: block; }
+
+.busy .ctl { pointer-events: none; }
+.spinner { display: inline-block; width: 18px; height: 18px; border-width: 2px; border-style: solid; border-radius: 50%; vertical-align: -3px; margin-right: 8px; -webkit-animation: spin .8s linear infinite; animation: spin .8s linear infinite; }
+@-webkit-keyframes spin { to { -webkit-transform: rotate(360deg); } }
+@keyframes spin { to { transform: rotate(360deg); } }
+.foot { text-align: center; font-size: 12px; margin-top: 4px; display: none; }
+.demo .foot { display: block; }
+
+/* ---------- dark theme ---------- */
+html.dark, .dark body { background: #000; color: #f5f5f7; }
+.dark .sub, .dark .label, .dark .ring .small, .dark .endsat, .dark .timeval .tl,
+.dark .breakdown div, .dark .details .dl, .dark .mode .mtime { color: #98989f; }
+.dark .label { color: #f5f5f7; }
+.dark .foot { color: #5a5a60; }
+.dark .card { background: #1c1c1e; }
+.dark .pill, .dark .iconbtn, .dark .stepbtn { background: #2c2c2e; color: #f5f5f7; }
+.dark .iconbtn path { fill: #f5f5f7; }
+.dark .pill .dot { background: #8e8e93; }
+.dark .pill.on .dot { background: #30d158; }
+.dark .pill.warn { color: #ff6961; } .dark .pill.warn .dot { background: #ff453a; }
+.dark .ring .track { stroke: #2c2c2e; }
+.dark .ring .prog { stroke: #f5f5f7; }
+.dark .robot .ln { stroke: #f5f5f7; } .dark .robot .ln2 { stroke: #636366; }
+.dark .mainbtn { background: #f5f5f7; color: #000; }
+.dark .mainbtn.stop { background: #2c2c2e; color: #ff6961; }
+.dark .mode { background: #2c2c2e; color: #f5f5f7; }
+.dark .mode.sel { background: #f5f5f7; color: #000; }
+.dark .mode.sel .mtime { color: #48484a; }
+.dark .mode .check path { fill: #000; }
+.dark .breakdown { border-top: 1px solid #2c2c2e; }
+.dark .details .dv { color: #f5f5f7; }
+.dark .details .dv.good { color: #30d158; } .dark .details .dv.bad { color: #ff6961; }
+.dark .banner.err { background: #3a1d1d; color: #ffb4ae; }
+.dark .banner.info { background: #2c2c2e; color: #f5f5f7; }
+.dark .spinner { border-color: rgba(0,0,0,.25); border-top-color: #000; }
+.dark .mainbtn.stop .spinner { border-color: rgba(255,105,97,.3); border-top-color: #ff6961; }
+
+/* ---------- light theme ---------- */
+html.light, .light body { background: #f2f2f7; color: #1c1c1e; }
+.light .sub, .light .ring .small, .light .endsat, .light .timeval .tl,
+.light .breakdown div, .light .details .dl, .light .mode .mtime { color: #6e6e73; }
+.light .foot { color: #aeaeb2; }
+.light .card { background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+.light .pill, .light .iconbtn, .light .stepbtn { background: #e5e5ea; color: #1c1c1e; }
+.light .iconbtn path { fill: #1c1c1e; }
+.light .pill .dot { background: #8e8e93; }
+.light .pill.on .dot { background: #34c759; }
+.light .pill.warn { color: #d70015; } .light .pill.warn .dot { background: #ff3b30; }
+.light .ring .track { stroke: #e5e5ea; }
+.light .ring .prog { stroke: #1c1c1e; }
+.light .robot .ln { stroke: #1c1c1e; } .light .robot .ln2 { stroke: #aeaeb2; }
+.light .mainbtn { background: #1c1c1e; color: #fff; }
+.light .mainbtn.stop { background: #e5e5ea; color: #d70015; }
+.light .mode { background: #f2f2f7; color: #1c1c1e; }
+.light .mode.sel { background: #1c1c1e; color: #fff; }
+.light .mode.sel .mtime { color: #aeaeb2; }
+.light .mode .check path { fill: #fff; }
+.light .breakdown { border-top: 1px solid #e5e5ea; }
+.light .details .dv.good { color: #248a3d; } .light .details .dv.bad { color: #d70015; }
+.light .banner.err { background: #ffe5e3; color: #a3000f; }
+.light .banner.info { background: #e5e5ea; color: #1c1c1e; }
+.light .spinner { border-color: rgba(255,255,255,.3); border-top-color: #fff; }
+.light .mainbtn.stop .spinner { border-color: rgba(215,0,21,.25); border-top-color: #d70015; }
+
+/* ---------- compact layouts (everything must fit without scrolling) ---------- */
+
+/* short landscape screens (touchscreens with the app's bars, small tablets) */
+@media (min-width: 761px) and (max-height: 760px) {
+	.wrap { padding-top: 16px; padding-bottom: 12px; }
+	.hdr { margin-bottom: 14px; }
+	.hdr h1 { font-size: 26px; }
+	.card { padding: 14px 18px 16px; margin-bottom: 12px; }
+	.label { margin-bottom: 10px; }
+	.ring { width: 200px; height: 200px; margin-bottom: 16px; }
+	.ring svg.dial { width: 200px; height: 200px; }
+	.ring .big { font-size: 44px; }
+	.ring .robot { width: 56px; height: 56px; }
+	.mode { min-height: 70px; padding: 11px 14px; }
+	.mode .mtime { margin-top: 4px; }
+	.stepbtn { width: 52px; height: 52px; line-height: 52px; font-size: 26px; }
+	.timeval .tv { font-size: 34px; }
+	.breakdown { margin-top: 12px; padding-top: 10px; }
+}
+
+/* phones and narrow portrait screens: one column, ring beside the button */
+@media (max-width: 760px) {
+	.wrap { padding: 12px 12px 8px; }
+	.hdr { margin-bottom: 10px; }
+	.hdr h1 { font-size: 22px; }
+	.hdr .sub { font-size: 13px; margin-top: 1px; }
+	.pill { font-size: 13px; padding: 6px 10px 6px 9px; margin-left: 8px; }
+	.pill .dot { margin-right: 6px; }
+	.iconbtn { width: 36px; height: 36px; margin-left: 8px; }
+	.iconbtn svg { width: 18px; height: 18px; }
+	.cols { display: block; }
+	.colL, .colR { width: 100%; padding: 0; display: block; }
+	.card { border-radius: 16px; padding: 12px 14px; margin-bottom: 10px; }
+	.colL .card { display: -webkit-flex; display: flex; -webkit-flex-direction: row; flex-direction: row; -webkit-align-items: center; align-items: center; margin-bottom: 10px; }
+	.ring { width: 128px; height: 128px; margin: 0 14px 0 0; -webkit-flex-shrink: 0; flex-shrink: 0; }
+	.ring svg.dial { width: 128px; height: 128px; }
+	.ring .big { font-size: 30px; letter-spacing: -.5px; }
+	.ring .small { font-size: 12px; margin-top: 4px; }
+	.ring .robot { display: none !important; }
+	.actions { -webkit-flex: 1; flex: 1; min-width: 0; }
+	.mainbtn { max-width: none; height: 52px; border-radius: 26px; font-size: 17px; padding: 0 14px; }
+	.busy .mainbtn { font-size: 14px; }
+	.endsat { font-size: 13px; margin-top: 8px; min-height: 0; }
+	.label { font-size: 15px; margin-bottom: 8px; }
+	.modes { margin: -4px; }
+	.modecell { padding: 4px; }
+	.mode { min-height: 58px; padding: 9px 11px; border-radius: 12px; }
+	.mode .mname { font-size: 14px; padding-right: 16px; }
+	.mode .mtime { font-size: 12px; margin-top: 3px; }
+	.mode .check { width: 14px; height: 14px; right: 8px; top: 10px; }
+	.stepbtn { width: 46px; height: 46px; line-height: 46px; font-size: 24px; }
+	.timeval .tv { font-size: 28px; }
+	.timeval .tl { font-size: 13px; margin-top: 2px; }
+	.breakdown { margin-top: 10px; padding-top: 8px; }
+	.breakdown div { font-size: 11px; }
+	.breakdown b { font-size: 15px; margin-bottom: 1px; }
+	.details .dv { font-size: 16px; }
+	.details .dl { font-size: 11px; margin-top: 2px; }
+	.banner { padding: 9px 12px; margin-bottom: 10px; font-size: 13px; border-radius: 12px; }
+	.demo .foot { display: none; }
+}
+</style>
+</head>
+<body class="dark">
+<div class="wrap" id="app">
+
+	<div class="hdr">
+		<div class="title">
+			<h1 id="robotName">Pool Robot</h1>
+			<div class="sub" id="subline">Connecting...</div>
+		</div>
+		<span class="pill" id="statePill"><span class="dot"></span><span id="pillText">--</span></span>
+		<button class="iconbtn" id="refreshBtn" aria-label="Refresh">
+			<svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+		</button>
+	</div>
+
+	<div class="banner err" id="problem"></div>
+	<div class="banner info" id="setup">Finish setup in Composer: enter the iAquaLink email and password, then pick the robot.</div>
+
+	<div class="cols">
+		<div class="colL">
+			<div class="card">
+				<div class="ring" id="ring">
+					<svg class="dial" viewBox="0 0 250 250">
+						<circle class="track" cx="125" cy="125" r="110"></circle>
+						<circle class="prog" id="ringProg" cx="125" cy="125" r="110" stroke-dasharray="691.15" stroke-dashoffset="691.15"></circle>
+					</svg>
+					<div class="center">
+						<svg class="robot" id="robotGlyph" viewBox="0 0 64 64">
+							<rect class="ln" x="8" y="18" width="48" height="30" rx="10"/>
+							<path class="ln ln2" d="M18 13h28"/>
+							<circle class="ln" cx="22" cy="33" r="5"/>
+							<circle class="ln" cx="42" cy="33" r="5"/>
+							<path class="ln ln2" d="M10 54h44"/>
+						</svg>
+						<div class="big" id="ringBig">--</div>
+						<div class="small" id="ringSmall">&nbsp;</div>
+					</div>
+				</div>
+				<div class="actions">
+					<button class="mainbtn ctl" id="mainBtn">Start Cleaning</button>
+					<div class="endsat" id="endsAt"></div>
+				</div>
+			</div>
+		</div>
+
+		<div class="colR">
+			<div class="card">
+				<div class="label">Cleaning Mode</div>
+				<div class="modes" id="modes"></div>
+			</div>
+
+			<div class="card">
+				<div class="label">Cleaning Time</div>
+				<div class="timerow">
+					<button class="stepbtn ctl" id="minusBtn" aria-label="Less time">&minus;</button>
+					<div class="timeval">
+						<div class="tv" id="totalTime">--</div>
+						<div class="tl" id="totalLabel">total cycle</div>
+					</div>
+					<button class="stepbtn ctl" id="plusBtn" aria-label="More time">+</button>
+				</div>
+				<div class="breakdown">
+					<div><b id="baseTime">--</b>mode default</div>
+					<div><b id="extraTime">--</b>extra time</div>
+					<div><b id="stepTime">--</b>per tap</div>
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="details">
+					<div class="d"><div class="dv" id="canister">--</div><div class="dl">Canister</div></div>
+					<div class="d"><div class="dv" id="errorVal">--</div><div class="dl">Errors</div></div>
+					<div class="d"><div class="dv" id="tempVal">--</div><div class="dl">Water</div></div>
+					<div class="d"><div class="dv" id="hoursVal">--</div><div class="dl">Run Hours</div></div>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<div class="foot" id="foot">&nbsp;</div>
+</div>
+
+<script>
+(function () {
+	"use strict";
+
+	var CIRC = 691.15; // 2 * pi * 110
+	var status = null;
+	var clockOffset = 0;   // controller clock - local clock, seconds
+	var lastReceipt = 0;
+	var demo = (typeof window.C4 === "undefined" || !window.C4 || typeof window.C4.sendCommand !== "function");
+
+	function $(id) { return document.getElementById(id); }
+	function nowSec() { return Date.now() / 1000; }
+	function ctrlNow() { return nowSec() + clockOffset; }
+
+	function fmtDur(min) {
+		if (min === null || min === undefined || isNaN(min)) { return "--"; }
+		min = Math.max(0, Math.round(min));
+		var h = Math.floor(min / 60), m = min % 60;
+		if (h === 0) { return m + " min"; }
+		return h + "h " + (m < 10 ? "0" : "") + m + "m";
+	}
+	function fmtClock(epoch) {
+		var d = new Date((epoch - clockOffset) * 1000);
+		var h = d.getHours(), m = d.getMinutes();
+		var ap = h >= 12 ? "PM" : "AM";
+		h = h % 12; if (h === 0) { h = 12; }
+		return h + ":" + (m < 10 ? "0" : "") + m + " " + ap;
+	}
+	function fmtAgo(epoch) {
+		if (!epoch) { return "never"; }
+		var s = Math.max(0, Math.round(ctrlNow() - epoch));
+		if (s < 60) { return "just now"; }
+		if (s < 3600) { return Math.floor(s / 60) + " min ago"; }
+		return Math.floor(s / 3600) + " h ago";
+	}
+	function setText(id, t) { var el = $(id); if (el && el.textContent !== t) { el.textContent = t; } }
+	function toggleClass(el, cls, on) {
+		var c = " " + el.className + " ", has = c.indexOf(" " + cls + " ") >= 0;
+		if (on && !has) { el.className = (el.className + " " + cls).replace(/^\s+/, ""); }
+		if (!on && has) { el.className = c.replace(" " + cls + " ", " ").replace(/^\s+|\s+$/g, ""); }
+	}
+
+	// ---------- talking to the driver ----------
+	function send(cmd, params) {
+		if (demo) { Demo.command(cmd, params || {}); return; }
+		try {
+			// async=true -> driver ExecuteCommand(); sendToProtocol=true -> our driver
+			window.C4.sendCommand(cmd, JSON.stringify(params || {}), true, true);
+		} catch (e) {
+			showProblem("Couldn't send command: " + e);
+		}
+	}
+	function requestStatus() {
+		if (demo) { Demo.push(); return; }
+		try { window.C4.sendCommand("GetStatus", "{}", false, true); } catch (e) { }
+	}
+
+	// Broker turns the driver's <pool_robot>JSON</pool_robot> DataToUI into
+	// JSON. Dig the payload out however it was wrapped.
+	function extract(obj, depth) {
+		if (obj === null || obj === undefined || depth > 6) { return null; }
+		if (typeof obj === "string") {
+			var t = obj.replace(/^\s+|\s+$/g, "");
+			if (t.charAt(0) === "{") {
+				try { return extract(JSON.parse(t), depth + 1); } catch (e) { return null; }
+			}
+			if (t.charAt(0) === "<") {
+				var m = t.match(/<pool_robot>([\s\S]*)<\/pool_robot>/);
+				if (m) {
+					var txt = m[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+					return extract(txt, depth + 1);
+				}
+			}
+			return null;
+		}
+		if (typeof obj !== "object") { return null; }
+		if (obj.v === 1 && obj.hasOwnProperty("stateText")) { return obj; }
+		var keys = ["pool_robot", "#text", "text", "value", "_", "data", "response"];
+		for (var i = 0; i < keys.length; i++) {
+			if (obj.hasOwnProperty(keys[i])) {
+				var r = extract(obj[keys[i]], depth + 1);
+				if (r) { return r; }
+			}
+		}
+		for (var k in obj) {
+			if (obj.hasOwnProperty(k) && typeof obj[k] === "object") {
+				var r2 = extract(obj[k], depth + 1);
+				if (r2) { return r2; }
+			}
+		}
+		return null;
+	}
+
+	window.onDataToUi = function (value) {
+		var s = extract(value, 0);
+		if (s) { apply(s); }
+	};
+	window.onVariable = function () { };
+	window.onSendCommandError = function (message) { showProblem("Command failed: " + message); };
+	window.onSubscribeToDataToUiError = function (message) { if (window.console) { console.log("subscribe error: " + message); } };
+	window.onSubscribeToVariableError = function () { };
+
+	// ---------- rendering ----------
+	function showProblem(text) {
+		var el = $("problem");
+		el.textContent = text || "";
+		toggleClass(el, "show", !!text);
+	}
+
+	// Theme: the driver's "UI Theme" property (Auto / Dark / Light). Auto
+	// follows the device's light/dark setting where the browser exposes it,
+	// and falls back to dark (touchscreens).
+	var currentTheme = null;
+	function applyTheme(pref) {
+		var t = (pref || "auto").toLowerCase();
+		if (t !== "light" && t !== "dark") {
+			t = "dark";
+			try {
+				if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) { t = "light"; }
+			} catch (e) { }
+		}
+		if (t === currentTheme) { return; }
+		currentTheme = t;
+		document.documentElement.className = t;
+		document.body.className = t;
+	}
+
+	function apply(s) {
+		applyTheme(s.theme);
+		status = s;
+		lastReceipt = nowSec();
+		if (s.now) { clockOffset = s.now - nowSec(); }
+		render();
+	}
+
+	function render() {
+		var s = status;
+		if (!s) { return; }
+		var app = $("app");
+		toggleClass(app, "busy", !!s.busy);
+
+		setText("robotName", s.robot ? s.robot.replace(/\s*\([^)]*\)\s*$/, "") : "Pool Robot");
+		toggleClass($("setup"), "show", !s.configured);
+		showProblem(s.problem);
+
+		// header pill
+		var pill = $("statePill");
+		var pillText = s.known ? s.stateText : "Unknown";
+		if (s.errorState) { pillText = "Error " + s.errorState; }
+		setText("pillText", pillText);
+		toggleClass(pill, "on", !!s.cleaning && !s.errorState);
+		toggleClass(pill, "warn", !!s.errorState);
+
+		var sub;
+		if (s.busy) { sub = s.busyText; }
+		else if (s.known) { sub = (s.modeName || "Mode unknown") + " · updated " + fmtAgo(s.updated); }
+		else if (s.configured) { sub = "Waiting for the robot's status..."; }
+		else { sub = "Not set up yet"; }
+		setText("subline", sub);
+
+		// ring + main button
+		renderClock();
+		var btn = $("mainBtn");
+		if (s.busy) {
+			btn.innerHTML = '<span class="spinner"></span>' + escapeHtml(s.busyText || "Working...");
+		} else {
+			btn.textContent = s.cleaning ? "Stop Cleaning" : "Start Cleaning";
+		}
+		toggleClass(btn, "stop", !!s.cleaning);
+		btn.disabled = !s.configured;
+
+		// modes
+		renderModes(s);
+
+		// time card
+		setText("totalTime", s.totalMinutes !== null && s.totalMinutes !== undefined ? fmtDur(s.totalMinutes) : "--");
+		setText("totalLabel", s.cleaning ? "this cycle" : "next cycle");
+		setText("baseTime", fmtDur(s.baseMinutes));
+		setText("extraTime", (s.extraMinutes > 0 ? "+" : "") + fmtDur(s.extraMinutes));
+		setText("stepTime", fmtDur(s.stepMinutes));
+		$("minusBtn").disabled = !s.configured || !(s.extraMinutes > 0);
+		$("plusBtn").disabled = !s.configured || s.extraMinutes >= s.maxExtraMinutes;
+
+		// details
+		var can = $("canister");
+		setText("canister", s.canister || "--");
+		toggleClass(can, "bad", s.canister === "Full");
+		toggleClass(can, "good", s.canister === "OK");
+		var ev = $("errorVal");
+		setText("errorVal", s.known ? (s.errorState ? "Code " + s.errorState : "None") : "--");
+		toggleClass(ev, "bad", !!s.errorState);
+		toggleClass(ev, "good", s.known && !s.errorState);
+		setText("tempVal", s.temperature ? Math.round(s.temperature) + "°" : "--");
+		setText("hoursVal", (s.totalHours || s.totalHours === 0) ? String(s.totalHours) : "--");
+
+		setText("foot", demo ? "Preview mode \u2014 not connected to a Control4 controller" : "");
+		toggleClass(app, "demo", demo);
+		scheduleFit();
+	}
+
+	function renderModes(s) {
+		var box = $("modes");
+		var modes = s.modes || [];
+		if (box.getAttribute("data-count") !== String(modes.length)) {
+			box.innerHTML = "";
+			for (var i = 0; i < modes.length; i++) {
+				var cell = document.createElement("div");
+				cell.className = "modecell";
+				var b = document.createElement("button");
+				b.className = "mode ctl";
+				b.setAttribute("data-id", modes[i].id);
+				b.innerHTML = '<span class="mname"></span><span class="mtime"></span>' +
+					'<svg class="check" viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg>';
+				b.onclick = onModeClick;
+				cell.appendChild(b);
+				box.appendChild(cell);
+			}
+			box.setAttribute("data-count", String(modes.length));
+		}
+		var btns = box.getElementsByTagName("button");
+		for (var j = 0; j < btns.length && j < modes.length; j++) {
+			var m = modes[j];
+			btns[j].setAttribute("data-id", m.id);
+			btns[j].getElementsByTagName("span")[0].textContent = m.name;
+			btns[j].getElementsByTagName("span")[1].textContent = m.minutes ? fmtDur(m.minutes) + " cycle" : " ";
+			toggleClass(btns[j], "sel", s.mode === m.id);
+			btns[j].disabled = !s.configured;
+		}
+	}
+
+	// ring/countdown, re-run every few seconds without a new status push
+	function renderClock() {
+		var s = status;
+		if (!s) { return; }
+		var big, small, frac = 0;
+		var remaining = 0;
+		if (s.cleaning && s.endEpoch > 0) {
+			remaining = Math.max(0, (s.endEpoch - ctrlNow()) / 60);
+		}
+		if (s.cleaning) {
+			if (s.endEpoch > 0 && s.totalMinutes) {
+				big = fmtRemain(remaining);
+				small = s.state === 3 ? "returning" : "remaining";
+				frac = 1 - remaining / s.totalMinutes;
+			} else {
+				big = s.stateText; small = "";
+				frac = 0.02;
+			}
+			setText("endsAt", s.endEpoch > 0 ? "Finishes around " + fmtClock(s.endEpoch) : "");
+		} else {
+			big = s.known ? s.stateText : "--";
+			small = s.known ? (s.totalMinutes ? fmtDur(s.totalMinutes) + " cycle ready" : "Ready") : "";
+			setText("endsAt", "");
+		}
+		frac = Math.max(0, Math.min(1, frac));
+		$("ringProg").setAttribute("stroke-dashoffset", String(CIRC * (1 - frac)));
+		$("ringProg").style.display = frac > 0 ? "" : "none"; // a round cap would show a dot at 0
+		setText("ringBig", big);
+		setText("ringSmall", small || " ");
+		$("robotGlyph").style.display = s.cleaning ? "none" : "";
+	}
+	function fmtRemain(min) {
+		var total = Math.ceil(min);
+		var h = Math.floor(total / 60), m = total % 60;
+		return h + ":" + (m < 10 ? "0" : "") + m;
+	}
+	function escapeHtml(t) {
+		return String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+	}
+
+	// ---------- input ----------
+	function onModeClick() {
+		if (!status || status.busy) { return; }
+		var id = parseInt(this.getAttribute("data-id"), 10);
+		if (id === status.mode) { return; }
+		send("SetCleaningMode", { mode: id });
+	}
+	$("mainBtn").onclick = function () {
+		if (!status || status.busy) { return; }
+		send(status.cleaning ? "StopCleaning" : "StartCleaning", {});
+	};
+	$("plusBtn").onclick = function () { if (status && !status.busy) { send("AddTime", {}); } };
+	$("minusBtn").onclick = function () { if (status && !status.busy) { send("ReduceTime", {}); } };
+	$("refreshBtn").onclick = function () {
+		var b = this;
+		toggleClass(b, "spin", true);
+		setTimeout(function () { toggleClass(b, "spin", false); }, 1200);
+		if (demo) { Demo.push(); } else { send("RefreshStatus", {}); }
+	};
+
+	// ---------- preview mode (no controller) ----------
+	var Demo = {
+		s: null,
+		init: function () {
+			var t = Math.floor(nowSec());
+			this.s = {
+				v: 1, configured: true, known: true, robot: "Pool Robot (JY21000123)",
+				state: 1, stateText: "Cleaning", cleaning: true, mode: 3, modeName: "Floor & Walls",
+				modes: [{ id: 1, name: "Floor Only", minutes: 75 }, { id: 3, name: "Floor & Walls", minutes: 165 },
+					{ id: 2, name: "Smart Floor & Walls", minutes: 130 }, { id: 0, name: "Waterline Only", minutes: 45 }],
+				baseMinutes: 165, extraMinutes: 15, stepMinutes: 15, maxExtraMinutes: 240, totalMinutes: 180,
+				cycleStart: t - 47 * 60, endEpoch: 0, remainingMinutes: 0, canister: "OK", errorState: 0,
+				temperature: 27, totalHours: 412, busy: false, busyText: "", problem: "", updated: t - 30, now: t
+			};
+			this.recalc();
+		},
+		recalc: function () {
+			var s = this.s, m;
+			for (var i = 0; i < s.modes.length; i++) { if (s.modes[i].id === s.mode) { m = s.modes[i]; } }
+			s.baseMinutes = m.minutes; s.modeName = m.name;
+			s.totalMinutes = s.baseMinutes + s.extraMinutes;
+			s.endEpoch = s.cycleStart + s.totalMinutes * 60;
+			s.stateText = s.cleaning ? "Cleaning" : "Idle"; s.state = s.cleaning ? 1 : 0;
+			s.now = Math.floor(nowSec());
+		},
+		push: function () { this.recalc(); this.s.theme = this.forceTheme || "auto"; apply(JSON.parse(JSON.stringify(this.s))); },
+		command: function (cmd, p) {
+			var self = this, s = this.s;
+			var labels = { StartCleaning: "Starting...", StopCleaning: "Stopping...", SetCleaningMode: "Setting mode...", AddTime: "Adding time...", ReduceTime: "Removing time..." };
+			if (!labels[cmd]) { this.push(); return; }
+			s.busy = true; s.busyText = labels[cmd]; this.push();
+			setTimeout(function () {
+				if (cmd === "StartCleaning") { s.cleaning = true; s.cycleStart = Math.floor(nowSec()); }
+				if (cmd === "StopCleaning") { s.cleaning = false; }
+				if (cmd === "SetCleaningMode") { s.mode = p.mode; }
+				if (cmd === "AddTime") { s.extraMinutes = Math.min(s.maxExtraMinutes, s.extraMinutes + s.stepMinutes); }
+				if (cmd === "ReduceTime") { s.extraMinutes = Math.max(0, s.extraMinutes - s.stepMinutes); }
+				s.busy = false; s.busyText = ""; s.updated = Math.floor(nowSec());
+				self.push();
+			}, 900);
+		}
+	};
+
+	// ---------- fit to screen ----------
+	// The page must never scroll. The CSS above picks a compact layout for
+	// the screen size; if the content is still taller than the window (the
+	// app's own bars, small phones, landscape phones), scale it down to fit.
+	var fitPending = false;
+	function setScale(el, k) {
+		var t = k < 1 ? "scale(" + k + ")" : "";
+		el.style.webkitTransform = t;
+		el.style.transform = t;
+	}
+	function fit() {
+		fitPending = false;
+		var app = $("app");
+		var vw = window.innerWidth || document.documentElement.clientWidth;
+		var vh = window.innerHeight || document.documentElement.clientHeight;
+		if (!vw || !vh) { return; }
+		setScale(app, 1);
+		app.style.width = "";
+		var k = 1;
+		// two passes: laying out wider (to fill the width once scaled)
+		// can change the height
+		for (var i = 0; i < 3; i++) {
+			var h = app.offsetHeight;
+			var next = Math.min(1, vh / h);
+			if (Math.abs(next - k) < 0.005 && i > 0) { break; }
+			k = next;
+			app.style.width = k < 1 ? Math.floor(vw / k) + "px" : "";
+		}
+		k = Math.min(1, vh / app.offsetHeight);
+		setScale(app, k);
+		// keep it centered when max-width stops it filling the screen
+		app.style.marginLeft = k < 1 ? Math.max(0, Math.floor((vw - app.offsetWidth * k) / 2)) + "px" : "";
+		app.style.marginRight = k < 1 ? "0" : "";
+	}
+	function scheduleFit() {
+		if (fitPending) { return; }
+		fitPending = true;
+		setTimeout(fit, 0);
+	}
+	window.addEventListener("resize", scheduleFit);
+	window.addEventListener("orientationchange", function () { setTimeout(fit, 300); });
+
+	// ---------- start ----------
+	function start() {
+		var q = (window.location.search || "").match(/[?&]theme=(\w+)/);
+		applyTheme(q ? q[1] : "auto");
+		scheduleFit();
+		if (q) { Demo.forceTheme = q[1]; }
+		if (demo) {
+			Demo.init();
+			Demo.push();
+		} else {
+			try { window.C4.subscribeToDataToUi(true); } catch (e) { }
+			requestStatus();
+		}
+		setInterval(function () {
+			renderClock();
+			if (status) { setText("subline", status.busy ? status.busyText : (status.known ? (status.modeName || "Mode unknown") + " · updated " + fmtAgo(status.updated) : $("subline").textContent)); }
+		}, 5000);
+		// keep the page fresh while it's open (the driver throttles real polls)
+		setInterval(function () { if (!demo) { requestStatus(); } }, 30000);
+	}
+
+	if (document.readyState === "loading") {
+		document.addEventListener("DOMContentLoaded", start);
+	} else {
+		start();
+	}
+})();
+</script>
+</body>
+</html>

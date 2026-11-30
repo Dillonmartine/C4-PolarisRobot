@@ -6,8 +6,8 @@
 	<name>Pool Robot (iAquaLink)</name>
 	<model>Pool Robot (iAquaLink)</model>
 	<created>07/27/2026 12:00 PM</created>
-	<modified>10/08/2026 08:40 AM</modified>
-	<version>13</version>
+	<modified>11/29/2026 12:00 PM</modified>
+	<version>14</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -26,9 +26,9 @@
 			<connectionname>UIBUTTON</connectionname>
 			<type>2</type>
 			<consumer>False</consumer>
-			<audiosource>True</audiosource>
-			<videosource>True</videosource>
-			<linelevel>True</linelevel>
+			<audiosource>False</audiosource>
+			<videosource>False</videosource>
+			<linelevel>False</linelevel>
 			<classes>
 				<class>
 					<classname>UIBUTTON</classname>
@@ -37,6 +37,8 @@
 		</connection>
 	</connections>
 	<capabilities>
+		<web_view_url proxybindingid="5001">controller://driver/PoolRobotButton/ui/index.html</web_view_url>
+		<mobile_web_view_enabled>true</mobile_web_view_enabled>
 		<navigator_display_option proxybindingid="5001">
 			<display_icons>
 				<Icon height="90" width="90">controller://driver/PoolRobotButton/icons/device/default_90.png</Icon>
@@ -67,106 +69,87 @@
 		<power_delay>0</power_delay>
 		<power_command_needed>False</power_command_needed>
 		<script file="driver.lua" />
+		<documentation file="www/documentation.rtf" />
 		<actions>
-			<action>
-				<name>Start Cleaning</name>
-				<command>StartCleaning</command>
-			</action>
-			<action>
-				<name>Stop Cleaning</name>
-				<command>StopCleaning</command>
-			</action>
-			<action>
-				<name>Refresh Robot List</name>
-				<command>RefreshRobotList</command>
-			</action>
+			<action><name>Start Cleaning</name><command>StartCleaning</command></action>
+			<action><name>Stop Cleaning</name><command>StopCleaning</command></action>
+			<action><name>Add Time</name><command>AddTime</command></action>
+			<action><name>Reduce Time</name><command>ReduceTime</command></action>
+			<action><name>Refresh Status</name><command>RefreshStatus</command></action>
+			<action><name>Refresh Robot List</name><command>RefreshRobotList</command></action>
 		</actions>
 		<commands>
+			<command><name>StartCleaning</name><description>Start cleaning NAME</description></command>
+			<command><name>StopCleaning</name><description>Stop cleaning NAME</description></command>
+			<command><name>ToggleCleaning</name><description>Toggle cleaning on NAME</description></command>
 			<command>
-				<name>StartCleaning</name>
-				<description>Start Cleaning</description>
+				<name>SetCleaningMode</name>
+				<description>Set NAME cleaning mode to PARAM1</description>
+				<params>
+					<param>
+						<name>Mode</name>
+						<type>LIST</type>
+						<items>
+							<item>Floor Only</item>
+							<item>Floor &amp; Walls</item>
+							<item>Smart Floor &amp; Walls</item>
+							<item>Waterline Only</item>
+						</items>
+					</param>
+				</params>
 			</command>
+			<command><name>AddTime</name><description>Add one time step to NAME cleaning cycle</description></command>
+			<command><name>ReduceTime</name><description>Remove one time step from NAME cleaning cycle</description></command>
 			<command>
-				<name>StopCleaning</name>
-				<description>Stop Cleaning</description>
+				<name>SetExtraTime</name>
+				<description>Set NAME extra cleaning time to PARAM1 minutes</description>
+				<params>
+					<param>
+						<name>Minutes</name>
+						<type>RANGED_INTEGER</type>
+						<minimum>0</minimum>
+						<maximum>240</maximum>
+					</param>
+				</params>
 			</command>
-			<command>
-				<name>RefreshRobotList</name>
-				<description>Refresh Robot List</description>
-			</command>
+			<command><name>RefreshStatus</name><description>Refresh NAME status</description></command>
+			<command><name>RefreshRobotList</name><description>Refresh NAME robot list</description></command>
 		</commands>
 		<properties>
+			<property><name>Driver Version</name><type>STRING</type><readonly>true</readonly><default /></property>
+			<property><name>Email</name><type>STRING</type><readonly>false</readonly><default /></property>
+			<property><name>Password</name><type>STRING</type><readonly>false</readonly><password>true</password><default /></property>
+			<property><name>Robot</name><type>DYNAMIC_LIST</type><readonly>false</readonly><default /></property>
+			<property><name>Robot Serial</name><type>STRING</type><readonly>true</readonly><default /></property>
+			<property><name>Poll Interval (Seconds)</name><type>STRING</type><readonly>false</readonly><default>120</default></property>
+			<property><name>Status</name><type>STRING</type><readonly>true</readonly><default /></property>
+			<property><name>Current State</name><type>STRING</type><readonly>true</readonly><default>Unknown</default></property>
+			<property><name>Cleaning Mode</name><type>STRING</type><readonly>true</readonly><default>Unknown</default></property>
+			<property><name>Cycle Time</name><type>STRING</type><readonly>true</readonly><default>Unknown</default></property>
+			<property><name>Time Remaining</name><type>STRING</type><readonly>true</readonly><default>-</default></property>
+			<property><name>Canister</name><type>STRING</type><readonly>true</readonly><default>Unknown</default></property>
+			<property><name>Error</name><type>STRING</type><readonly>true</readonly><default>None</default></property>
 			<property>
-				<name>Email</name>
-				<type>STRING</type>
+				<name>UI Theme</name>
+				<type>LIST</type>
 				<readonly>false</readonly>
-				<default />
-			</property>
-			<property>
-				<name>Password</name>
-				<type>STRING</type>
-				<readonly>false</readonly>
-				<password>true</password>
-				<default />
-			</property>
-			<property>
-				<name>Robot</name>
-				<type>DYNAMIC_LIST</type>
-				<readonly>false</readonly>
-				<default />
-			</property>
-			<property>
-				<name>Robot Serial</name>
-				<type>STRING</type>
-				<readonly>true</readonly>
-				<default />
-			</property>
-			<property>
-				<name>Status</name>
-				<type>STRING</type>
-				<readonly>true</readonly>
-				<default>Idle</default>
+				<default>Auto</default>
+				<items><item>Auto</item><item>Dark</item><item>Light</item></items>
 			</property>
 			<property>
 				<name>Debug Mode</name>
 				<type>LIST</type>
 				<readonly>false</readonly>
 				<default>Off</default>
-				<items>
-					<item>Off</item>
-					<item>Print</item>
-				</items>
-			</property>
-			<property>
-				<name>Current State</name>
-				<type>STRING</type>
-				<readonly>true</readonly>
-				<default>Idle</default>
-			</property>
-			<property>
-				<name>Poll Interval (Seconds)</name>
-				<type>STRING</type>
-				<readonly>false</readonly>
-				<default>0</default>
-			</property>
-			<property>
-				<name>Canister</name>
-				<type>STRING</type>
-				<readonly>true</readonly>
-				<default>Unknown</default>
+				<items><item>Off</item><item>Print</item></items>
 			</property>
 		</properties>
 	</config>
 	<events>
-		<event>
-			<id>1</id>
-			<name>Canister Full</name>
-			<description>The robot reports its debris canister needs emptying</description>
-		</event>
-		<event>
-			<id>2</id>
-			<name>Canister Emptied</name>
-			<description>The robot's debris canister is no longer reported full</description>
-		</event>
+		<event><id>1</id><name>Canister Full</name><description>NAME reports its debris canister needs emptying</description></event>
+		<event><id>2</id><name>Canister Emptied</name><description>NAME debris canister is no longer reported full</description></event>
+		<event><id>3</id><name>Cleaning Started</name><description>NAME started cleaning</description></event>
+		<event><id>4</id><name>Cleaning Stopped</name><description>NAME stopped cleaning or finished its cycle</description></event>
+		<event><id>5</id><name>Robot Error</name><description>NAME reported an error</description></event>
 	</events>
 </devicedata>
