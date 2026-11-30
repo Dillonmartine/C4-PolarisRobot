@@ -1,162 +1,221 @@
-# Pool Robot (iAquaLink) — Control4 Driver
+# Pool Robot (iAquaLink) — Control4 Experience Driver
 
-A Control4 DriverWorks driver that controls a Zodiac / Polaris robotic pool cleaner through the iAquaLink cloud. It puts a **Pool Robot** button in the Control4 app that starts and stops the robot and shows whether it's cleaning. It also exposes the robot's canister status to Composer programming.
+A Control4 DriverWorks **Experience driver** for Zodiac / Polaris robotic pool cleaners on the iAquaLink cloud. Tapping the **Pool Robot** icon in the Control4 app opens a control page where you can:
 
-**Current version:** 13 · **File:** `PoolRobotButton.c4z` · **Proxy:** `uibutton`
+- **Check status:** cleaning / idle / returning, time remaining with a progress ring, the estimated finish time, canister state, error code, water temperature and run hours.
+- **Start or stop** a cleaning cycle.
+- **Change the cleaning mode:** Floor Only, Floor & Walls, Smart Floor & Walls, Waterline Only. Each mode shows its cycle length.
+- **Adjust the cleaning time:** add or remove time in the robot's step size (usually 15 minutes). The page shows the mode's default length, the extra time and the total.
+
+**Current version:** 14 · **File:** `PoolRobotButton.c4z` · **Proxy:** `uibutton` with a driver-hosted web view
+
+| Dark theme, cleaning | Light theme, idle | Phone |
+|---|---|---|
+| ![Dark theme while cleaning](docs/screenshots/tablet-dark.png) | ![Light theme while idle](docs/screenshots/tablet-light.png) | ![Phone layout](docs/screenshots/phone-dark.png) |
+
+The page follows the Control4 X4 look, in dark and light themes, and always fits the screen without scrolling. The navigation icon shows the robot in black and white and changes when it's cleaning:
+
+![Navigation icons: idle and cleaning](docs/screenshots/icons.png)
 
 > **Unofficial driver.** It uses the iAquaLink cloud API, which was reverse-engineered from the official iAquaLink app. Zodiac/Fluidra doesn't support or document this API, and it can change without notice.
 
 ---
 
-## Features
-
-- **One-tap toggle:** tap the Pool Robot icon in the Control4 app to start cleaning, and tap again to stop.
-- **Live icon state:** the icon switches between an idle image and a cleaning image, and it stays in sync with the robot even when someone starts or stops it from the iAquaLink app.
-- **Robot picker:** after login, the driver lists the robots on the iAquaLink account in a dropdown, so you don't have to type a serial number.
-- **Status polling (optional):** the driver can check the robot's state on a schedule.
-- **Canister alerts:** a property and events report when the debris canister needs emptying.
-- **Programming actions:** Start Cleaning, Stop Cleaning and Refresh Robot List are available in Composer programming and on the Actions tab.
-
 ## Requirements
 
-- A Control4 controller with internet access. The driver connects outbound over HTTPS/WSS on port 443.
-- An iAquaLink account (email and password) with the robot already set up in the iAquaLink app.
-- A robot that the iAquaLink app can control over the cloud. The driver was built and tested against a **VR / Vortex-family** robot, which uses the `vr` command set. Other robot families (CycloNext, CycloBat, i2d) report their state differently and may not work.
+- Control4 **OS 3.1.3 or later**. The page shows on T3/T4 touchscreens and, with a current Control4 app, on phones and tablets (local and remote).
+- Internet access from the controller (outbound HTTPS/WSS on port 443).
+- An iAquaLink account with the robot already set up in the iAquaLink app.
+- A **VR / Vortex-family** robot (Polaris VRX iQ+, Zodiac RA 65xx iQ and similar), which uses the `vr` command set. Other families (CycloNext, CycloBat, i2d) report their state differently and may not work.
 - Composer Pro, for installation.
 
 ## Installation
 
 1. In Composer Pro, open **Driver → Add or Update Driver or Agent** and select `PoolRobotButton.c4z`.
-2. In **System Design**, add **Pool Robot (iAquaLink)** to the room where the button should appear.
-3. Select the driver and fill in the properties described below.
-4. Open **Navigators** (or the room's UI settings) and make sure the **Pool Robot** button is visible in the section where you want it.
+2. In **System Design**, add **Pool Robot (iAquaLink)** to the room (or select the existing one to upgrade it in place).
+3. Fill in the properties below.
+4. In the room's **Navigator** properties, make the **Pool Robot** button visible in the menus where you want it.
 5. Refresh Navigators.
 
-**Upgrading from an earlier version:** the serial number you entered in v10 or earlier is kept and used until the robot list loads. Buttons already in your project keep their old name ("Experience Button") until you rename them; only newly added drivers default to "Pool Robot". If Composer still shows the old generic icon, restart Composer.
+**Upgrading from v13 or earlier:** add the new `.c4z` over the existing driver. The selected robot, credentials and canister state are kept. Two behavior changes:
+- Tapping the icon now **opens the control page** instead of toggling the robot. Use the page's Start/Stop button, or the **Toggle Cleaning** command in programming.
+- New installs default **Poll Interval** to 120 seconds; an existing project keeps its current value. The page refreshes the status each time it's opened, even with polling off.
 
 ## Setup
 
-1. Enter the iAquaLink **Email** and **Password**. The driver logs in and loads the robot list on its own.
-2. Choose your robot from the **Robot** dropdown. If the account has only one robot, it's selected for you.
-3. Optional: set **Poll Interval (Seconds)**, for example to `300`, so the icon and canister status stay current between commands.
-4. Check **Status**. It should go from `Logged in` to `Loading robot list...` to `Found N robot(s)`. Once polling runs, it shows the robot's state.
+1. Enter the iAquaLink **Email** and **Password**. The driver logs in and loads the robot list.
+2. Choose the robot in the **Robot** dropdown (selected automatically if there's only one).
+3. Check **Status**: it goes `Logged in` → `Loading robot list...` → `Found N robot(s)`, then shows the robot's state.
 
-If the dropdown shows `(no robots found - use Refresh Robot List)`, check the credentials and run the **Refresh Robot List** action.
+## The control page
+
+| Area | What it shows / does |
+|---|---|
+| Header | Robot name, current mode, when the status was last updated, a state badge (turns red with an error code), and a refresh button. |
+| Status ring | While cleaning: time remaining and progress, plus "Finishes around …". While idle: the length of the next cycle. |
+| Start / Stop | Starts or stops cleaning. While a command is in progress, the button shows a spinner and the other controls pause. |
+| Cleaning mode | Four tiles with each mode's cycle length; the current mode is highlighted. |
+| Cleaning time | − / + change the extra time by one step. Shows the mode default, extra time and per-tap step. The total applies to the current cycle while cleaning, or the next cycle when idle. |
+| Details | Canister (OK/Full), error code, water temperature, total run hours. |
+
+Problems (wrong credentials, robot offline, unconfirmed commands) appear as a red banner at the top of the page. If the driver isn't set up yet, a banner says to finish setup in Composer.
 
 ## Properties
 
 | Property | Type | Editable | Description |
 |---|---|---|---|
-| **Email** | Text | Yes | iAquaLink account email. Changing it clears the session and reloads the robot list. |
-| **Password** | Password | Yes | iAquaLink account password. Changing it clears the session and reloads the robot list. |
-| **Robot** | Dropdown | Yes | Robots on the account, shown as `Name (SERIAL)`. Devices named "VR" are left out of the list (see [Known limitations](#known-limitations)). |
+| **Driver Version** | Text | Read-only | Driver version. |
+| **Email** / **Password** | Text / Password | Yes | iAquaLink account. Changing either clears the session and reloads the robot list. |
+| **Robot** | Dropdown | Yes | Robots on the account, shown as `Name (SERIAL)`. Devices named "VR" are left out. |
 | **Robot Serial** | Text | Read-only | Serial number of the selected robot. |
-| **Status** | Text | Read-only | Last driver activity or error, such as `Logging in...`, `Start command sent`, `Cleaning` or `Login failed (401)`. |
-| **Current State** | Text | Read-only | `Cleaning` or `Idle`. This matches the button icon. |
-| **Canister** | Text | Read-only | `OK`, `Full` or `Unknown`. It shows `Unknown` until the robot first reports a canister value. |
-| **Poll Interval (Seconds)** | Text | Yes | How often to check the robot's status. `0` (the default) turns polling off. Values below 15 are raised to 15. |
-| **Debug Mode** | List | Yes | `Off` or `Print`. `Print` writes detailed logs to the Lua tab in Composer. Everything is also written to the driver log no matter what this is set to. |
+| **Poll Interval (Seconds)** | Text | Yes | How often to read the robot's status. `0` turns scheduled polling off. Minimum 15. Default 120. |
+| **Status** | Text | Read-only | Last driver activity or error. |
+| **Current State** | Text | Read-only | `Idle`, `Cleaning`, `Paused`, `Returning` or `Unknown`. |
+| **Cleaning Mode** | Text | Read-only | Current cleaning mode. |
+| **Cycle Time** | Text | Read-only | Total cycle length, e.g. `180 min (165 + 15 extra)`. |
+| **Time Remaining** | Text | Read-only | Minutes left while cleaning; counts down between polls. |
+| **Canister** | Text | Read-only | `OK`, `Full` or `Unknown`. |
+| **Error** | Text | Read-only | `None` or the robot's error code. |
+| **UI Theme** | List | Yes | `Auto` (default), `Dark` or `Light`. Auto follows the device's light/dark setting where the browser reports it, and otherwise uses Dark. |
+| **Debug Mode** | List | Yes | `Print` writes detailed logs to Composer's Lua tab. Everything is also written to the driver log. |
 
-## Actions and commands
+## Programming
 
-These are available as **device commands** in programming and as buttons on the driver's **Actions** tab:
+### Commands (device commands; the main ones are also on the Actions tab)
 
-| Action | Command | What it does |
+| Command | Parameters | What it does |
 |---|---|---|
-| Start Cleaning | `StartCleaning` | Starts a cleaning cycle. |
-| Stop Cleaning | `StopCleaning` | Stops the robot. |
-| Refresh Robot List | `RefreshRobotList` | Reloads the robot dropdown from the iAquaLink account. |
+| Start Cleaning | — | Starts a cycle. |
+| Stop Cleaning | — | Stops the robot. |
+| Toggle Cleaning | — | Starts if idle, stops if cleaning (the old tap behavior). |
+| Set Cleaning Mode | Mode: Floor Only / Floor & Walls / Smart Floor & Walls / Waterline Only | Changes the cleaning mode. |
+| Add Time / Reduce Time | — | Adds or removes one step of extra time. |
+| Set Extra Time | Minutes (0–240) | Sets the extra time directly; rounded to the robot's step size. |
+| Refresh Status | — | Reads the robot's status now. |
+| Refresh Robot List | — | Reloads the Robot dropdown. |
 
-Tapping the button in the Control4 app toggles between the two: it starts the robot if it's idle and stops it if it's cleaning.
-
-## Events
+### Events
 
 | Event | Fires when |
 |---|---|
-| **Canister Full** | The robot reports that its debris canister needs emptying. |
-| **Canister Emptied** | The canister goes from full back to OK. |
+| Cleaning Started | The robot goes from idle to cleaning (from any source, including the iAquaLink app). |
+| Cleaning Stopped | The robot stops or finishes its cycle. |
+| Canister Full / Canister Emptied | The canister state changes. The last state is saved, so a reboot doesn't re-fire it. |
+| Robot Error | The robot reports a non-zero error code. |
 
-Each event fires only when the state changes, not on every status check. The last canister state is saved, so restarting the controller doesn't fire **Canister Full** again for a canister that was already reported.
+State-change events are detected from status reports, so they depend on polling (or a command) to notice the change.
 
-### Programming examples
+### Variables
 
-- **Notify when the canister is full:** When *Pool Robot → Canister Full*, send a push notification: "Pool robot canister needs emptying."
-- **Morning clean:** in the Scheduler at 7:00 AM, run *Pool Robot → Start Cleaning*.
-- **Stop when the pool is in use:** When a pool-area scene runs, run *Pool Robot → Stop Cleaning*.
+`ROBOT_STATE` (string), `IS_CLEANING` (bool), `CLEANING_MODE` (string), `TIME_REMAINING` (minutes), `CANISTER_FULL` (bool).
+
+### Examples
+
+- **Morning clean:** Scheduler 7:00 AM → *Pool Robot → Set Cleaning Mode (Floor & Walls)*, then *Start Cleaning*.
+- **Quick tidy before guests:** a "Party" scene → *Set Cleaning Mode (Floor Only)*, *Set Extra Time (0)*, *Start Cleaning*.
+- **Canister alert:** When *Pool Robot → Canister Full* → push notification.
+- **Error alert:** When *Pool Robot → Robot Error* → push notification with the robot's `Error` property.
 
 ## How it works
 
 | Step | Endpoint | Purpose |
 |---|---|---|
-| Login | `POST https://prod.zodiac-io.com/users/v1/login` | Gets the session tokens and user ID. |
-| Robot list | `GET https://r-api.iaqualink.net/devices.json` | Lists the devices on the account for the dropdown. |
-| Status | `GET https://prod.zodiac-io.com/devices/v1/{serial}/shadow` | Reads the robot's reported state for polling. |
-| Start/stop | WebSocket `wss://prod-socket.zodiac-io.com/devices` | Authorizes against the robot and sends `setCleanerState`. |
+| Login | `POST https://prod.zodiac-io.com/users/v1/login` | Session tokens and user ID. |
+| Robot list | `GET https://r-api.iaqualink.net/devices.json` | Devices on the account. |
+| Status | `GET https://prod.zodiac-io.com/devices/v1/{serial}/shadow` | The robot's reported state. |
+| Commands | WebSocket `wss://prod-socket.zodiac-io.com/devices` | `authorize`, then `setCleanerState` / `setCleaningMode`. |
 
-- The driver logs in only when it needs to: on the first command, poll or list refresh. If a request comes back 401 or 403, it logs in again.
-- For start and stop, the driver opens the WebSocket, waits for the robot to report its current state, and then sends the command. It closes the connection once the server confirms the change, or after 8 seconds if no confirmation arrives. No connection is left open.
-- The driver reads three values from the robot's reported state:
-  - `equipment.robot.state`: `1` = cleaning, anything else = idle.
-  - `equipment.robot.canister`: `0` = OK, `1` = full.
-  - `equipment.robot.errorState`: logged only; not yet exposed as a property.
-- Requests send an iAquaLink-app User-Agent because the API sits behind a web application firewall that rejects other clients.
+**Commands.** Commands are queued and sent over one short WebSocket session: connect → authorize → wait for the robot's reported state → send each command and wait up to 8 seconds for the cloud to echo it → close. Nothing stays open. A status read follows 4 seconds later.
+
+| Action | Message | Field in `equipment.robot` |
+|---|---|---|
+| Start / stop | `setCleanerState` | `state`: 1 start, 0 stop |
+| Mode | `setCleaningMode` | `prCyc`: 0 Waterline Only, 1 Floor Only, 2 Smart Floor & Walls, 3 Floor & Walls |
+| Extra time | `setCleaningMode` | `stepper`: extra minutes, followed by a message clearing it (as the app does) |
+
+**Status fields read:** `state`, `prCyc`, `cycleStartTime`, `durations` (`waterTim`, `quickTim`, `smartTim`, `deepTim`, `firstSmartTim`), `stepper`, `stepperAdjTime`, `canister`, `errorState`, `totalHours`, `sensors.sns_1`. Time remaining = `cycleStartTime` + (mode duration + `stepper`) − now. Before the robot has learned its Smart cycle, `smartTim` is 0 and `firstSmartTim` is used.
+
+**Page ↔ driver.** The page (`www/ui/index.html`, declared via `web_view_url` and `mobile_web_view_enabled`) uses the UI Button proxy's JavaScript API. It sends commands with `C4.sendCommand(...)` and receives status through `C4:SendDataToUI`, as one `<pool_robot>` element holding a JSON object. The page is self-contained (inline CSS/JS) and written for older touchscreen browsers (ES5, no CSS variables or grid).
+
+**Look.** The page follows the Control4 X4 app's style: neutral, flat cards and inverted colours for the selected option, in matching dark and light themes.
+
+**Fits without scrolling.** The page never scrolls. Phones get a compact one-column layout with the ring beside the Start/Stop button, and short screens get a tighter version of the two-column layout. If the content is still taller than the screen (because of the app's own bars, a very small phone, or landscape on a phone), the page scales itself down to fit and refits on rotation or resize.
+
+**Previewing the page.** Open `www/ui/index.html` in any browser (add `?theme=light` or `?theme=dark` to pick a theme). With no controller present it runs in preview mode with sample data and simulated commands.
 
 ## Troubleshooting
 
-Set **Debug Mode** to `Print` and open the **Lua** tab in Composer to watch the driver's activity.
+Set **Debug Mode** to `Print` and open the **Lua** tab in Composer.
 
 | Symptom | Likely cause and fix |
 |---|---|
-| `Error: Email/Password not set` | Fill in both properties. |
-| `Login failed (401)` or `(403)` | Wrong credentials. Check that you can sign in to the iAquaLink app with them. |
-| `Robot list failed (…)` | The device-list endpoint was unreachable or rejected the request. Check the controller's internet access, then run **Refresh Robot List**. |
-| `No robots found on account` | The account has no devices, or its only device is named "VR" (which is excluded). |
-| `Error: no robot selected` | Pick a robot in the **Robot** dropdown. |
-| `Handshake failed` | The WebSocket upgrade was rejected, usually because the session expired. Change and restore the password to force a fresh login, or wait for the next poll to log in again. |
-| Status sticks at `Start command sent` | The server didn't confirm the command within 8 seconds. Check the robot in the iAquaLink app; it may be offline or out of the water. |
-| Icon doesn't match the robot | Turn on polling, or start/stop the robot once from Control4 to resync it. |
-| **Canister** never changes from `Unknown` | Your robot may not report `canister` at that path. Turn on `Print` and look for `canister=` lines or the raw status response in the log. |
+| Tapping the icon doesn't open a page | OS older than 3.1.3, or an outdated Control4 app on the phone. Also refresh Navigators after upgrading. |
+| Page says "Finish setup in Composer" | Email, password or robot isn't set. |
+| `Login failed (401/403)` | Wrong credentials; check them in the iAquaLink app. |
+| "Robot didn't respond" | The authorize step timed out; the robot may be offline or out of the water. |
+| "Command sent but not confirmed" | The cloud didn't echo the command within 8 seconds. Check the iAquaLink app; the status refresh 4 seconds later shows what the robot actually did. |
+| "iAquaLink rejected the connection" | The session expired. The driver logs in again on the next try. |
+| Mode or time changes don't take effect | Your robot may not be VR-family, or may only accept changes in certain states. Look for `ws message` lines in the log. |
+| Time remaining looks wrong | The controller's clock is used for the countdown; check its time zone and time sync. |
 
 ## Known limitations
 
-- **Unofficial API:** an update on Zodiac's side can break the driver.
-- **Robot families:** start/stop uses the `vr` command set. Robots that use a different command set will log in and appear in the list but may not respond.
-- **The "VR" exclusion matches device names, not device types.** If your account lists the robot itself with the name "VR", it won't appear in the dropdown. To change the filter, edit `EXCLUDED_DEVICE_NAMES` in `driver.lua`.
-- **The canister mapping comes from community reverse-engineering** and hasn't been confirmed on every model.
-- **No canister updates without polling:** with polling off, the canister status only updates when the robot is started or stopped.
-- **Undeclared events:** the driver also calls `FireEvent("Cleaning")` and `FireEvent("Idle")` when the state changes, but those events aren't declared in `driver.xml`, so they don't appear in Composer programming.
-- **Outdated built-in documentation:** `www/documentation.rtf` inside the driver is still the generic "Scenario Experience Button" template text.
+- **Unofficial API:** a change on Zodiac's side can break the driver.
+- **Robot families:** only the `vr` command set is implemented.
+- **Mode codes and the stepper** come from community captures of VR robots (RA 65xx iQ, VRX iQ+) and haven't been confirmed on every model.
+- **Error codes** are shown as numbers; their meanings aren't documented.
+- **The "VR" exclusion matches device names**, not types. Edit `EXCLUDED_DEVICE_NAMES` in `driver.lua` to change it.
+- **Appears under Comfort, not Pools.** Control4 lists only Pool-type drivers under Pools, and Experience buttons can only go in the Listen, Watch, Security and Comfort menus. Showing the robot under Pools would mean adding a second, Pool-type connection that uses Control4's standard pool controls instead of this page.
+- The page can't show anything the robot doesn't report, so values like temperature appear as `--` on models that don't send them.
 
 ## Security notes
 
-- The iAquaLink password is stored as a Composer password property in Director and is sent only to the Zodiac login endpoint over TLS.
-- Session tokens are kept in memory only and are not saved across restarts.
-- The device-list request passes the session token as a URL query parameter, which is how that endpoint expects it. Anything that logs full URLs, such as debug logs, may capture the token.
-- The `API_KEY` constant in `driver.lua` is the public application key embedded in the iAquaLink app; it isn't an account secret.
+- The password is stored as a Composer password property and sent only to the Zodiac login endpoint over TLS.
+- Session tokens are kept in memory only.
+- The device-list request passes the session token as a URL query parameter, as that endpoint expects. Anything logging full URLs may capture it.
+- `API_KEY` in `driver.lua` is the public application key embedded in the iAquaLink app, not an account secret.
+- The web page receives status only; credentials never reach it.
 
 ## Package contents
 
 ```
 PoolRobotButton.c4z
-├── driver.xml            Driver definition: properties, actions, events, icons
-├── driver.lua            Driver logic
-├── dkjson.lua            JSON library (MIT, David Kolf)
-├── icons/                Source artwork (idle.PNG, cleaning.PNG)
+├── driver.xml              Proxy, web view, commands, properties, events
+├── driver.lua              Driver logic
+├── dkjson.lua              JSON library (MIT, David Kolf)
 └── www/
-    ├── documentation.rtf Composer documentation tab (template text)
-    ├── icons/
-    │   ├── device_sm.png / device_lg.png   Composer icons (16 / 32 px)
-    │   └── device/                          App icons, default + selected,
-    │                                        70 / 90 / 300 / 512 / 1024 px
-    └── icons-old/        Earlier icon set, not referenced by driver.xml
+    ├── ui/index.html       The control page (self-contained)
+    ├── documentation.rtf   Composer documentation tab
+    └── icons/              Composer icons + app icons (default/selected)
 ```
+
+### Repository layout
+
+```
+PoolRobotButton.c4z           Ready-to-install driver (built from PoolRobotButton/)
+PoolRobotButton/              Driver source (the files that go in the .c4z)
+├── icons/source/             Colour originals the navigation icons are made from
+└── tools/make_icons.py       Rebuilds every icon size from icons/source/
+docs/screenshots/             Images used in this README
+```
+
+**Building the .c4z.** From `PoolRobotButton/`, run:
+
+```
+zip -X -r ../PoolRobotButton.c4z driver.xml driver.lua dkjson.lua www -x "www/icons-old/*"
+```
+
+**Icons.** The navigation icons are the original robot photo renders with the colour and the OFF/CLEANING text removed, re-centred on a square canvas. Idle and cleaning use the same crop and scale so the robot doesn't shift between states. The colour originals are in `icons/source/`. To regenerate every size in `www/icons/`, run `python3 tools/make_icons.py` (needs Pillow).
+
+The `icons/` source artwork, `tools/` and `www/icons-old/` in the repo aren't included in the package.
 
 ## Version history
 
 | Version | Changes |
 |---|---|
+| 14 | Rebuilt as an Experience driver with a control page: live status and countdown, start/stop, cleaning mode, extra cleaning time. The page follows the X4 look with dark and light themes (**UI Theme** property), fits any screen without scrolling, and is built to load in the app away from home. New commands (Toggle Cleaning, Set Cleaning Mode, Add/Reduce Time, Set Extra Time, Refresh Status), events (Cleaning Started/Stopped, Robot Error), variables and status properties. Commands now go through a queued WebSocket session. Tapping the icon opens the page instead of toggling. Navigation icons are now black and white, without the OFF/CLEANING text. |
 | 13 | Added the **Canister** property and the **Canister Full** / **Canister Emptied** events. |
-| 12 | Proxy now defaults to the name "Pool Robot"; Composer now uses the robot icons (new 16 and 32 px images). |
-| 11 | Added the **Robot** dropdown loaded from the iAquaLink account, the **Refresh Robot List** action and the "VR" name filter. **Robot Serial** became read-only. |
-| 10 | Added status polling, icon states (idle/cleaning) synced from the robot, and the **Current State** property. |
+| 12 | Proxy defaults to "Pool Robot"; Composer uses the robot icons. |
+| 11 | **Robot** dropdown from the account, **Refresh Robot List**, "VR" name filter. |
+| 10 | Status polling, idle/cleaning icon states, **Current State**. |
 | 7 | Initial start/stop over the WebSocket API with a tap-to-toggle button. |
