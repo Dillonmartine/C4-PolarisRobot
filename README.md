@@ -7,7 +7,7 @@ A Control4 DriverWorks **Experience driver** for Zodiac / Polaris robotic pool c
 - **Change the cleaning mode:** Floor Only, Floor & Walls, Smart Floor & Walls, Waterline Only. Each mode shows its cycle length.
 - **Adjust the cleaning time:** add or remove time in the robot's step size (usually 15 minutes). The page shows the mode's default length, the extra time and the total.
 
-**Current version:** 16 · **File:** `PoolRobotButton.c4z` · **Proxy:** `uibutton` with a driver-hosted web view
+**Current version:** 18 · **File:** `PoolRobotButton.c4z` · **Proxy:** `uibutton` with a driver-hosted web view
 
 | Dark theme, cleaning | Light theme, idle | Phone |
 |---|---|---|
@@ -37,7 +37,7 @@ The page follows the Control4 X4 look, in dark and light themes, and always fits
 4. In the room's **Navigator** properties, make the **Pool Robot** button visible in the menus where you want it.
 5. Refresh Navigators.
 
-**Upgrading from v14 or v15:** add the new `.c4z` over the existing driver; nothing to reconfigure.
+**Upgrading from v14 to v17:** add the new `.c4z` over the existing driver; nothing to reconfigure.
 
 **Upgrading from v13 or earlier:** add the new `.c4z` over the existing driver. The selected robot, credentials and canister state are kept. Two behavior changes:
 - Tapping the icon now **opens the control page** instead of toggling the robot. Use the page's Start/Stop button, or the **Toggle Cleaning** command in programming.
@@ -58,7 +58,7 @@ The page follows the Control4 X4 look, in dark and light themes, and always fits
 | Start / Stop | Starts or stops cleaning. While a command is in progress, the button shows a spinner and the other controls pause. |
 | Cleaning mode | Four tiles with each mode's cycle length; the current mode is highlighted. |
 | Cleaning time | − / + change the extra time by one step. Shows the mode default, extra time and per-tap step. The total applies to the current cycle while cleaning, or the next cycle when idle. |
-| Details | Canister (OK/Full), error code, water temperature, total run hours. |
+| Details | Canister (OK/Full), error code, water temperature in °F or °C per the **Temperature Units** setting (the robot reports °C), and the robot's lifetime run hours. Values the robot doesn't report show as `--`. |
 
 Problems (wrong credentials, robot offline, unconfirmed commands) appear as a red banner at the top of the page. If the driver isn't set up yet, a banner says to finish setup in Composer.
 
@@ -72,12 +72,13 @@ Problems (wrong credentials, robot offline, unconfirmed commands) appear as a re
 | **Robot Serial** | Text | Read-only | Serial number of the selected robot. |
 | **Poll Interval (Seconds)** | Text | Yes | How often to read the robot's status. `0` turns scheduled polling off. Minimum 15. Default 120. |
 | **Status** | Text | Read-only | Last driver activity or error. |
-| **Current State** | Text | Read-only | `Idle`, `Cleaning`, `Paused`, `Returning` or `Unknown`. |
+| **Current State** | Text | Read-only | `Idle`, `Cleaning`, `Paused`, `Returning`, `Offline` or `Unknown`. |
 | **Cleaning Mode** | Text | Read-only | Current cleaning mode. |
 | **Cycle Time** | Text | Read-only | Total cycle length, e.g. `180 min (165 + 15 extra)`. |
 | **Time Remaining** | Text | Read-only | Minutes left while cleaning; counts down between polls. |
 | **Canister** | Text | Read-only | `OK`, `Full` or `Unknown`. |
 | **Error** | Text | Read-only | `None` or the robot's error code. |
+| **Temperature Units** | List | Yes | `Fahrenheit` (default) or `Celsius`, for the water temperature on the page. Changing it updates an open page straight away. |
 | **UI Theme** | List | Yes | `Auto` (default), `Dark` or `Light`. Auto follows the device's light/dark setting where the browser reports it, and otherwise uses Dark. |
 | **Debug Mode** | List | Yes | `Print` writes detailed logs to Composer's Lua tab. Everything is also written to the driver log. |
 
@@ -109,7 +110,7 @@ State-change events are detected from status reports, so they depend on polling 
 
 ### Variables
 
-`ROBOT_STATE` (string), `IS_CLEANING` (bool), `CLEANING_MODE` (string), `TIME_REMAINING` (minutes), `CANISTER_FULL` (bool).
+`ROBOT_STATE` (string, includes `Offline`), `IS_CLEANING` (bool), `CLEANING_MODE` (string), `TIME_REMAINING` (minutes), `CANISTER_FULL` (bool), `ROBOT_ONLINE` (bool).
 
 ### Examples
 
@@ -127,7 +128,9 @@ State-change events are detected from status reports, so they depend on polling 
 | Status | `GET https://prod.zodiac-io.com/devices/v1/{serial}/shadow` | The robot's reported state. |
 | Commands | WebSocket `wss://prod-socket.zodiac-io.com/devices` | `authorize`, then `setCleanerState` / `setCleaningMode`. |
 
-**Commands.** Commands are queued and sent over one short WebSocket session: connect → authorize → wait for the robot's reported state → send each command and wait up to 8 seconds for the cloud to echo it → close. Nothing stays open. A status read follows 4 seconds later.
+**Commands.** Commands are queued and sent over one short WebSocket session: connect → authorize → wait for the robot's reported state → send each command and wait up to 8 seconds for the cloud to echo it → close. Nothing stays open. A status read follows 4 seconds later. If the authorize reply shows the robot isn't connected, nothing is sent and the page says the robot is offline: the cloud would otherwise accept and echo the command without the robot ever receiving it. Every command also has a 30-second hard limit covering login, connection and sending, after which it gives up and reports that the robot may be offline.
+
+**Online/offline.** The cloud reports the robot's own connection in `state.reported.aws.status` (`connected` when online) and when it last checked in, in `aws.timestamp`. While it isn't connected, the driver shows **Offline** and treats the robot as not cleaning, whatever its last reported state was.
 
 | Action | Message | Field in `equipment.robot` |
 |---|---|---|
@@ -157,7 +160,8 @@ Set **Debug Mode** to `Print` and open the **Lua** tab in Composer.
 | Page stays on "Connecting..." while Composer shows the driver working | The page isn't receiving the driver's status. Select the driver in Composer, open the **Lua** tab and watch the output while you open the page (Debug Mode isn't needed). `[Pool Robot] panel request via Navigator: GetStatus` means the page reaches the driver; `[Pool Robot panel] panel start \| C4 api present` means Navigator's bridge exists on that device; `first ... payload type=... starts: ...` shows the format Navigator uses; `unrecognised ... payload` appears only for a format the page doesn't handle yet. Send those lines to whoever maintains the driver. |
 | Page says "Finish setup in Composer" | Email, password or robot isn't set. |
 | `Login failed (401/403)` | Wrong credentials; check them in the iAquaLink app. |
-| "Robot didn't respond" | The authorize step timed out; the robot may be offline or out of the water. |
+| "The robot is offline" | iAquaLink reports the robot as disconnected. Check that it's in the pool, powered on and connected in the iAquaLink app. The warning clears by itself once the robot reconnects. |
+| "Robot didn't respond - it may be offline" | The command got no answer within 30 seconds (login, connection or the robot itself). |
 | "Command sent but not confirmed" | The cloud didn't echo the command within 8 seconds. Check the iAquaLink app; the status refresh 4 seconds later shows what the robot actually did. |
 | "iAquaLink rejected the connection" | The session expired. The driver logs in again on the next try. |
 | Mode or time changes don't take effect | Your robot may not be VR-family, or may only accept changes in certain states. Look for `ws message` lines in the log. |
@@ -218,6 +222,8 @@ The `icons/` source artwork, `tools/` and `www/icons-old/` in the repo aren't in
 
 | Version | Changes |
 |---|---|
+| 18 | New **Temperature Units** setting (Fahrenheit by default, or Celsius) for the water temperature on the page. The robot reports °C; the page converts it. |
+| 17 | When the robot is offline, Start and other commands now stop straight away with "The robot is offline" instead of staying on "Starting...", and the page shows **Offline** with when the robot was last seen. Every command has a 30-second hard limit. Fixed a bug that left every command after the first one stuck (Control4's `KillTimer` returns 0, not nil). Start-up calls moved into `OnDriverLateInit`, as Control4 requires. New `ROBOT_ONLINE` variable. |
 | 16 | Fix for the page staying on "Connecting..." (the same issue found in the Hatch Rest driver). The page now reads the driver's status in every form Navigator may deliver it: plain XML, XML escaped once or twice, numeric escapes, a JSON-quoted string, an object, or the direct return value of the command. Added diagnostics to the Lua log (see Troubleshooting). |
 | 15 | Navigator reliability fixes, matching the Hatch Rest driver: the page address and icon are re-sent 3 and 20 seconds after start-up and when the proxy asks for them, so a Navigator no longer misses them. Page commands now go through `UIRequest`, and parameters are accepted in every form Navigators send them, so changing the cleaning mode from the page works on every Navigator. Each page only accepts status from its own driver. The icon is sent only when the state changes. |
 | 14 | Rebuilt as an Experience driver with a control page: live status and countdown, start/stop, cleaning mode, extra cleaning time. The page follows the X4 look with dark and light themes (**UI Theme** property), fits any screen without scrolling, and is built to load in the app away from home. New commands (Toggle Cleaning, Set Cleaning Mode, Add/Reduce Time, Set Extra Time, Refresh Status), events (Cleaning Started/Stopped, Robot Error), variables and status properties. Commands now go through a queued WebSocket session. Tapping the icon opens the page instead of toggling. Navigation icons are now black and white, without the OFF/CLEANING text. |

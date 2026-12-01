@@ -6,8 +6,8 @@
 	<name>Pool Robot (iAquaLink)</name>
 	<model>Pool Robot (iAquaLink)</model>
 	<created>07/27/2026 12:00 PM</created>
-	<modified>12/01/2026 10:30 AM</modified>
-	<version>16</version>
+	<modified>12/01/2026 12:20 PM</modified>
+	<version>18</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -129,6 +129,13 @@
 			<property><name>Time Remaining</name><type>STRING</type><readonly>true</readonly><default>-</default></property>
 			<property><name>Canister</name><type>STRING</type><readonly>true</readonly><default>Unknown</default></property>
 			<property><name>Error</name><type>STRING</type><readonly>true</readonly><default>None</default></property>
+			<property>
+				<name>Temperature Units</name>
+				<type>LIST</type>
+				<readonly>false</readonly>
+				<default>Fahrenheit</default>
+				<items><item>Fahrenheit</item><item>Celsius</item></items>
+			</property>
 			<property>
 				<name>UI Theme</name>
 				<type>LIST</type>

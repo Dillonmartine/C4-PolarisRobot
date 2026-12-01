@@ -26,7 +26,7 @@
 
 local json = require("dkjson")
 
-DRIVER_VERSION = "16"
+DRIVER_VERSION = "18"
 
 -- ===================== Constants =====================
 local LOGIN_URL   = "https://prod.zodiac-io.com/users/v1/login"
@@ -51,8 +51,11 @@ local NO_ROBOTS_ITEM = "(no robots found - use Refresh Robot List)"
 MIN_POLL_INTERVAL_SECONDS = 15   -- floor for the scheduled poll
 UI_REFRESH_MIN_SECONDS    = 10   -- the UI can't force a poll more often than this
 COMMAND_ACK_TIMEOUT       = 8    -- seconds to wait for the cloud to echo a command
+COMMAND_DEADLINE          = 30   -- hard limit for a whole command (login + connect + send)
 UNCONFIRMED_STEP_DELAY    = 2    -- seconds between messages that expect no echo
 POST_COMMAND_POLL_DELAY   = 4    -- seconds after a command before re-reading status
+OFFLINE_TEXT = "Robot didn't respond - it may be offline. Check that it's in the pool, powered on and connected in the iAquaLink app."
+OFFLINE_REPORTED_TEXT = "The robot is offline. Check that it's in the pool, powered on and connected in the iAquaLink app."
 DEFAULT_STEP_MINUTES      = 15   -- used when the robot doesn't report stepperAdjTime
 MAX_EXTRA_MINUTES         = 240  -- upper bound for the stepper
 
@@ -109,6 +112,8 @@ gCmdQueue = {}        -- pending robot commands, sent in order once authorized
 gInFlight = nil       -- command sent and awaiting the cloud's echo
 gBusyText = nil       -- shown in the UI while commands are in progress
 gLastError = nil      -- last command/connection problem, shown in the UI
+gLastErrorIsOffline = false
+gPrevActive = nil     -- was the robot cleaning at the last report (for events)
 
 -- timers
 gPollTimerId = nil
@@ -117,6 +122,7 @@ gStepTimerId = nil
 gPostCmdTimerId = nil
 gUrlTimer1 = nil
 gUrlTimer2 = nil
+gCmdDeadlineTimer = nil
 gIconState = nil      -- last icon sent to the proxy
 
 -- ===================== Logging =====================
@@ -136,6 +142,20 @@ function SetStatusText(text)
 end
 
 -- ===================== Small helpers =====================
+
+-- C4:KillTimer returns 0 rather than nil, so "id = C4:KillTimer(id)" leaves
+-- a non-nil id behind and the timer still looks active. Always clear timers
+-- through this helper, which returns nil.
+function StopTimer(id)
+	if id ~= nil and id ~= 0 then
+		C4:KillTimer(id)
+	end
+	return nil
+end
+
+function TimerActive(id)
+	return id ~= nil and id ~= 0
+end
 function Trim(s)
 	return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -231,18 +251,24 @@ end
 -- ===================== Driver lifecycle =====================
 
 function OnDriverInit()
+	-- Control4 lists most APIs (timers, properties, network, proxy messages)
+	-- as unsafe before OnDriverLateInit, so only variables are created here.
 	C4:AllowExecute(true)
 	gDebugMode = Properties["Debug Mode"] or "Off"
-	SetStatusText("Starting")
-
-	C4:CreateNetworkConnection(NET_BINDING, WS_HOST, "SSL")
-	C4:NetPortOptions(NET_BINDING, WS_PORT, "SSL", {})
-
 	C4:AddVariable("ROBOT_STATE", "Unknown", "STRING", true, false)
 	C4:AddVariable("IS_CLEANING", "0", "BOOL", true, false)
 	C4:AddVariable("CLEANING_MODE", "", "STRING", true, false)
 	C4:AddVariable("TIME_REMAINING", "0", "NUMBER", true, false)
 	C4:AddVariable("CANISTER_FULL", "0", "BOOL", true, false)
+	C4:AddVariable("ROBOT_ONLINE", "1", "BOOL", true, false)
+end
+
+function OnDriverLateInit()
+	SetStatusText("Starting")
+	C4:UpdateProperty("Driver Version", DRIVER_VERSION)
+
+	C4:CreateNetworkConnection(NET_BINDING, WS_HOST, "SSL")
+	C4:NetPortOptions(NET_BINDING, WS_PORT, "SSL", {})
 
 	-- Restore the selected robot so the dropdown shows it before the
 	-- device list is fetched again (falls back to the v10 free-text serial).
@@ -260,14 +286,10 @@ function OnDriverInit()
 		C4:SetVariable("CANISTER_FULL", gCanisterFull and "1" or "0")
 	end
 
-	C4:UpdateProperty("Driver Version", DRIVER_VERSION)
-	SetIcon(false)
 	RestartPolling()
 	gTickTimerId = C4:AddTimer(60, "SECONDS", true)
-	DebugPrint("driver initialized (v" .. DRIVER_VERSION .. ")")
-end
+	DebugPrint("driver started (v" .. DRIVER_VERSION .. ")")
 
-function OnDriverLateInit()
 	-- The UI Button proxy ignores URL_CHANGED / ICON_CHANGED sent before it's
 	-- ready, so publish shortly after start-up and again later as a safety
 	-- net (same fix as the Hatch driver).
@@ -282,8 +304,8 @@ end
 
 function OnDriverDestroyed()
 	CloseWebSocket()
-	for _, id in ipairs({ gPollTimerId, gTickTimerId, gPostCmdTimerId, gUrlTimer1, gUrlTimer2 }) do
-		C4:KillTimer(id)
+	for _, id in ipairs({ gPollTimerId, gTickTimerId, gPostCmdTimerId, gUrlTimer1, gUrlTimer2, gStepTimerId, gCmdDeadlineTimer }) do
+		StopTimer(id)
 	end
 end
 
@@ -325,21 +347,19 @@ function OnPropertyChanged(sProperty)
 			SetSelectedRobot(label, serial)
 			DebugPrint("selected robot " .. tostring(label))
 			if changed then
-				gStatus, gStatusKnown, gPrevState, gPrevError = {}, false, nil, nil
+				gStatus, gStatusKnown, gPrevState, gPrevError, gPrevActive = {}, false, nil, nil, nil
 				PollStatus(true)
 			end
 		end
 	elseif sProperty == "Poll Interval (Seconds)" then
 		RestartPolling()
-	elseif sProperty == "UI Theme" then
+	elseif sProperty == "UI Theme" or sProperty == "Temperature Units" then
 		PushStatusToUI()
 	end
 end
 
 function RestartPolling()
-	if gPollTimerId ~= nil then
-		gPollTimerId = C4:KillTimer(gPollTimerId)
-	end
+	gPollTimerId = StopTimer(gPollTimerId)
 	local interval = tonumber(Properties["Poll Interval (Seconds)"])
 	if interval == nil or interval <= 0 then
 		DebugPrint("scheduled polling disabled")
@@ -367,6 +387,11 @@ function OnTimerExpired(idTimer)
 	elseif idTimer == gUrlTimer1 or idTimer == gUrlTimer2 then
 		if idTimer == gUrlTimer1 then gUrlTimer1 = nil else gUrlTimer2 = nil end
 		PublishUrlAndIcon()
+	elseif idTimer == gCmdDeadlineTimer then
+		gCmdDeadlineTimer = nil
+		if gBusyText ~= nil or #gCmdQueue > 0 or gInFlight ~= nil then
+			AbortCommands(OFFLINE_TEXT, true)
+		end
 	elseif idTimer == gPostCmdTimerId then
 		gPostCmdTimerId = nil
 		PollStatus(true)
@@ -385,7 +410,7 @@ function HandleCommand(sCommand, tParams)
 	elseif sCommand == "StopCleaning" then
 		CmdSetCleaning(false)
 	elseif sCommand == "ToggleCleaning" then
-		CmdSetCleaning(not IsActiveState(gStatus.state))
+		CmdSetCleaning(not ComputeDerived().cleaning)
 	elseif sCommand == "SetCleaningMode" then
 		CmdSetMode(ParamValue(tParams, "Mode", "mode"))
 	elseif sCommand == "AddTime" then
@@ -592,9 +617,11 @@ function HandleLoginResponse(strData, responseCode, errMsg)
 
 	local function fail(text, detail)
 		DebugPrint(text .. " " .. tostring(detail))
-		gCmdQueue = {}
-		gBusyText = nil
-		ReportProblem(text)
+		if pending.commands or #gCmdQueue > 0 then
+			AbortCommands(text)
+		else
+			ReportProblem(text)
+		end
 	end
 
 	if tonumber(responseCode) ~= 200 then
@@ -670,18 +697,15 @@ function HandleStatusResponse(strData, responseCode, errMsg)
 	end
 
 	local shadow = json.decode(strData or "")
-	local robot = type(shadow) == "table" and type(shadow.state) == "table"
-		and type(shadow.state.reported) == "table"
-		and type(shadow.state.reported.equipment) == "table"
-		and shadow.state.reported.equipment.robot
-	if type(robot) ~= "table" then
-		DebugPrint("status response missing equipment.robot: " .. tostring(strData))
+	local reported = type(shadow) == "table" and type(shadow.state) == "table" and shadow.state.reported
+	if type(reported) ~= "table" then
+		DebugPrint("status response missing state.reported: " .. tostring(strData))
 		return
 	end
-	if gLastError ~= nil and string.find(gLastError, "iAquaLink", 1, true) then
+	if gLastError ~= nil and string.find(gLastError, "Couldn't reach iAquaLink", 1, true) then
 		gLastError = nil
 	end
-	ApplyRobotReport(robot)
+	ApplyReportedBlock(reported)
 end
 
 -- ===================== Status model =====================
@@ -691,8 +715,37 @@ local REPORT_FIELDS = {
 	"canister", "errorState", "errorCode", "totalHours", "firstSmrtFlag",
 }
 
--- Merges an equipment.robot report (from the shadow poll or a websocket
--- message) into gStatus and publishes it everywhere.
+-- state.reported.aws.status is the cloud's view of the robot's own
+-- connection: "connected" when it's online. aws.timestamp is when the robot
+-- last talked to the cloud, in milliseconds.
+function RobotOnline()
+	if gStatus.awsStatus == nil or gStatus.awsStatus == "" then
+		return nil -- unknown (older firmware or no report yet)
+	end
+	return string.lower(gStatus.awsStatus) == "connected"
+end
+
+-- Applies a whole reported block (aws + equipment.robot) from the shadow
+-- poll or a websocket message.
+function ApplyReportedBlock(reported)
+	if type(reported.aws) == "table" then
+		if reported.aws.status ~= nil and reported.aws.status ~= json.null then
+			gStatus.awsStatus = tostring(reported.aws.status)
+		end
+		local ts = tonumber(reported.aws.timestamp)
+		if ts ~= nil then
+			gStatus.lastContact = ts > 1e11 and math.floor(ts / 1000) or ts
+		end
+		if RobotOnline() and gLastErrorIsOffline then
+			gLastError = nil
+			gLastErrorIsOffline = false
+		end
+	end
+	local robot = type(reported.equipment) == "table" and reported.equipment.robot
+	ApplyRobotReport(type(robot) == "table" and robot or {})
+end
+
+-- Merges an equipment.robot report into gStatus and publishes it everywhere.
 function ApplyRobotReport(robot)
 	if type(robot) ~= "table" then
 		return
@@ -740,6 +793,12 @@ function ComputeDerived()
 	d.state = tonumber(s.state)
 	d.stateText = gStatusKnown and (ROBOT_STATES[d.state] or ("State " .. tostring(s.state))) or "Unknown"
 	d.cleaning = IsActiveState(d.state)
+	d.online = RobotOnline()
+	if d.online == false then
+		-- the last reported state is stale while the robot is offline
+		d.stateText = "Offline"
+		d.cleaning = false
+	end
 	d.mode = tonumber(s.prCyc)
 	d.modeName = d.mode ~= nil and MODES[d.mode] ~= nil and MODES[d.mode].name or ""
 	d.baseMinutes = d.mode ~= nil and ModeMinutes(d.mode) or nil
@@ -773,6 +832,7 @@ function PublishStatus(fireEvents)
 	C4:UpdateProperty("Error", d.errorState ~= 0 and ("Code " .. tostring(d.errorState)) or "None")
 
 	C4:SetVariable("ROBOT_STATE", d.stateText)
+	C4:SetVariable("ROBOT_ONLINE", d.online == false and "0" or "1")
 	C4:SetVariable("IS_CLEANING", d.cleaning and "1" or "0")
 	C4:SetVariable("CLEANING_MODE", d.modeName)
 	C4:SetVariable("TIME_REMAINING", tostring(d.remainingMinutes))
@@ -783,9 +843,10 @@ function PublishStatus(fireEvents)
 	end
 
 	if fireEvents and d.state ~= nil then
-		if gPrevState ~= nil and IsActiveState(d.state) ~= IsActiveState(gPrevState) then
-			C4:FireEvent(IsActiveState(d.state) and "Cleaning Started" or "Cleaning Stopped")
+		if gPrevActive ~= nil and d.cleaning ~= gPrevActive then
+			C4:FireEvent(d.cleaning and "Cleaning Started" or "Cleaning Stopped")
 		end
+		gPrevActive = d.cleaning
 		gPrevState = d.state
 		if gPrevError ~= nil and d.errorState ~= 0 and gPrevError == 0 then
 			C4:FireEvent("Robot Error")
@@ -854,6 +915,8 @@ function BuildUiStatus(d)
 		state = d.state,
 		stateText = d.stateText,
 		cleaning = d.cleaning,
+		online = d.online,
+		lastContact = gStatus.lastContact or 0,
 		mode = d.mode,
 		modeName = d.modeName,
 		modes = modes,
@@ -868,7 +931,8 @@ function BuildUiStatus(d)
 		canister = canister,
 		errorState = d.errorState,
 		errorCode = d.errorCode,
-		temperature = gStatus.temperature,
+		temperature = gStatus.temperature, -- Celsius, as the robot reports it
+		tempUnit = Properties["Temperature Units"] == "Celsius" and "C" or "F",
 		totalHours = tonumber(gStatus.totalHours),
 		busy = gBusyText ~= nil,
 		busyText = gBusyText or "",
@@ -996,7 +1060,7 @@ function HandleDevicesResponse(strData, responseCode, errMsg)
 	SetSelectedRobot(selected, gRobotLabels[selected])
 	SetStatusText("Found " .. tostring(#labels) .. " robot(s)")
 	if gRobotLabels[selected] ~= current then
-		gStatus, gStatusKnown, gPrevState, gPrevError = {}, false, nil, nil
+		gStatus, gStatusKnown, gPrevState, gPrevError, gPrevActive = {}, false, nil, nil, nil
 		PollStatus(true)
 	else
 		PushStatusToUI()
@@ -1018,9 +1082,12 @@ function QueueRobotCommands(list, busyText)
 	SetStatusText(busyText)
 	PushStatusToUI()
 
-	if gInFlight ~= nil or gStepTimerId ~= nil then
+	if gInFlight ~= nil or TimerActive(gStepTimerId) or TimerActive(gCmdDeadlineTimer) then
 		return -- a session is mid-flight; the queue drains in order
 	end
+	-- Whatever happens (login hangs, the socket never answers, the robot is
+	-- offline), the command gives up and says so within COMMAND_DEADLINE.
+	gCmdDeadlineTimer = C4:AddTimer(COMMAND_DEADLINE, "SECONDS", false)
 	if gWsConnected and gWsHandshakeDone and gWsAuthorized then
 		SendNextCommand()
 		return
@@ -1052,9 +1119,7 @@ function ConnectWebSocket()
 end
 
 function ArmStepTimer(seconds)
-	if gStepTimerId ~= nil then
-		gStepTimerId = C4:KillTimer(gStepTimerId)
-	end
+	gStepTimerId = StopTimer(gStepTimerId)
 	gStepTimerId = C4:AddTimer(seconds, "SECONDS", false)
 end
 
@@ -1083,38 +1148,46 @@ end
 -- confirmed=true: the cloud echoed the command. false: the step timer
 -- expired (either no echo expected, or the echo never came).
 function OnCommandStepDone(confirmed)
-	if gStepTimerId ~= nil then
-		gStepTimerId = C4:KillTimer(gStepTimerId)
-	end
+	gStepTimerId = StopTimer(gStepTimerId)
 	if gInFlight == nil then
 		-- timed out before authorization completed
 		if not gWsAuthorized and #gCmdQueue > 0 then
-			DebugPrint("timed out connecting to the robot")
-			gCmdQueue = {}
-			gBusyText = nil
-			CloseWebSocket()
-			ReportProblem("Robot didn't respond - check it in the iAquaLink app")
+			AbortCommands(OFFLINE_TEXT, true)
 		end
 		return
 	end
 	if not confirmed and gInFlight.confirmKey ~= nil then
 		DebugPrint("no confirmation for " .. gInFlight.action)
 		gLastError = "Command sent but not confirmed - the robot may be offline"
+		gLastErrorIsOffline = true
 	end
 	gInFlight = nil
 	SendNextCommand()
 end
 
+-- Stops everything in progress and tells the user why.
+function AbortCommands(text, offline)
+	DebugPrint("command aborted: " .. tostring(text))
+	gCmdQueue = {}
+	gInFlight = nil
+	gBusyText = nil
+	gStepTimerId = StopTimer(gStepTimerId)
+	gCmdDeadlineTimer = StopTimer(gCmdDeadlineTimer)
+	CloseWebSocket()
+	gLastErrorIsOffline = offline == true
+	ReportProblem(text)
+	PublishStatus(true)
+end
+
 function FinishCommands()
+	gCmdDeadlineTimer = StopTimer(gCmdDeadlineTimer)
 	gBusyText = nil
 	CloseWebSocket()
 	if gLastError ~= nil then
 		SetStatusText("Error: " .. gLastError)
 	end
 	PublishStatus(true)
-	if gPostCmdTimerId ~= nil then
-		gPostCmdTimerId = C4:KillTimer(gPostCmdTimerId)
-	end
+	gPostCmdTimerId = StopTimer(gPostCmdTimerId)
 	gPostCmdTimerId = C4:AddTimer(POST_COMMAND_POLL_DELAY, "SECONDS", false)
 end
 
@@ -1133,13 +1206,7 @@ function OnConnectionStatusChanged(idBinding, nPort, strStatus)
 	if gWsConnected then
 		SendWsHandshake()
 	elseif gInFlight ~= nil or #gCmdQueue > 0 then
-		gInFlight = nil
-		gCmdQueue = {}
-		gBusyText = nil
-		if gStepTimerId ~= nil then
-			gStepTimerId = C4:KillTimer(gStepTimerId)
-		end
-		ReportProblem("Connection to iAquaLink closed before the command finished")
+		AbortCommands("Connection to iAquaLink closed before the command finished")
 	end
 end
 
@@ -1203,11 +1270,7 @@ function ParseHandshakeResponse()
 		DebugPrint("websocket handshake failed: " .. headerBlock)
 		-- most often an expired session: log in fresh next time
 		ForgetSession()
-		gCmdQueue = {}
-		gInFlight = nil
-		gBusyText = nil
-		CloseWebSocket()
-		ReportProblem("iAquaLink rejected the connection - try again")
+		AbortCommands("iAquaLink rejected the connection - try again")
 	end
 end
 
@@ -1236,9 +1299,7 @@ function MakeClientToken()
 end
 
 function CloseWebSocket()
-	if gStepTimerId ~= nil then
-		gStepTimerId = C4:KillTimer(gStepTimerId)
-	end
+	gStepTimerId = StopTimer(gStepTimerId)
 	if gWsConnected then
 		local mask = { math.random(0, 255), math.random(0, 255), math.random(0, 255), math.random(0, 255) }
 		C4:SendToNetwork(NET_BINDING, WS_PORT,
@@ -1256,7 +1317,8 @@ end
 -- Pulls equipment.robot out of the shapes the socket uses for reports:
 --   payload.robot.state.reported.equipment.robot   (reply to authorize)
 --   payload.state.reported.equipment.robot         (state updates)
-function ExtractReported(payload, which)
+-- Returns the whole reported/desired block (aws + equipment).
+function ExtractBlock(payload, which)
 	if type(payload) ~= "table" then
 		return nil
 	end
@@ -1265,7 +1327,12 @@ function ExtractReported(payload, which)
 		state = payload.robot.state
 	end
 	local block = type(state) == "table" and state[which]
-	if type(block) == "table" and type(block.equipment) == "table" and type(block.equipment.robot) == "table" then
+	return type(block) == "table" and block or nil
+end
+
+function ExtractReported(payload, which)
+	local block = ExtractBlock(payload, which)
+	if block ~= nil and type(block.equipment) == "table" and type(block.equipment.robot) == "table" then
 		return block.equipment.robot
 	end
 	return nil
@@ -1278,16 +1345,21 @@ function OnWsMessage(strData)
 		return
 	end
 
-	local reported = ExtractReported(msg.payload, "reported")
+	local reported = ExtractBlock(msg.payload, "reported")
 	if reported ~= nil then
-		ApplyRobotReport(reported)
+		ApplyReportedBlock(reported)
 	end
 
 	if not gWsAuthorized then
 		if msg.payload ~= nil then
 			gWsAuthorized = true
-			if gStepTimerId ~= nil then
-				gStepTimerId = C4:KillTimer(gStepTimerId)
+			gStepTimerId = StopTimer(gStepTimerId)
+			-- The cloud accepts commands for an offline robot (it only
+			-- records them as "desired"), so check the robot's own
+			-- connection before sending anything.
+			if RobotOnline() == false then
+				AbortCommands(OFFLINE_REPORTED_TEXT, true)
+				return
 			end
 			SendNextCommand()
 		end

@@ -501,13 +501,15 @@ html.light, .light body { background: #f2f2f7; color: #1c1c1e; }
 		// header pill
 		var pill = $("statePill");
 		var pillText = s.known ? s.stateText : "Unknown";
-		if (s.errorState) { pillText = "Error " + s.errorState; }
+		var offline = s.online === false;
+		if (s.errorState && !offline) { pillText = "Error " + s.errorState; }
 		setText("pillText", pillText);
 		toggleClass(pill, "on", !!s.cleaning && !s.errorState);
-		toggleClass(pill, "warn", !!s.errorState);
+		toggleClass(pill, "warn", !!s.errorState || offline);
 
 		var sub;
 		if (s.busy) { sub = s.busyText; }
+		else if (offline) { sub = "Offline" + (s.lastContact ? " · last seen " + fmtAgo(s.lastContact) : ""); }
 		else if (s.known) { sub = (s.modeName || "Mode unknown") + " · updated " + fmtAgo(s.updated); }
 		else if (s.configured) { sub = "Waiting for the robot's status..."; }
 		else { sub = "Not set up yet"; }
@@ -545,7 +547,12 @@ html.light, .light body { background: #f2f2f7; color: #1c1c1e; }
 		setText("errorVal", s.known ? (s.errorState ? "Code " + s.errorState : "None") : "--");
 		toggleClass(ev, "bad", !!s.errorState);
 		toggleClass(ev, "good", s.known && !s.errorState);
-		setText("tempVal", s.temperature ? Math.round(s.temperature) + "°" : "--");
+		// the robot reports water temperature in Celsius; the driver's
+		// Temperature Units setting picks what to show (Fahrenheit by default)
+		var unitC = s.tempUnit === "C";
+		setText("tempVal", s.temperature
+			? Math.round(unitC ? s.temperature : s.temperature * 9 / 5 + 32) + (unitC ? "\u00b0C" : "\u00b0F")
+			: "--");
 		setText("hoursVal", (s.totalHours || s.totalHours === 0) ? String(s.totalHours) : "--");
 
 		setText("foot", demo ? "Preview mode \u2014 not connected to a Control4 controller" : "");
@@ -605,6 +612,7 @@ html.light, .light body { background: #f2f2f7; color: #1c1c1e; }
 		} else {
 			big = s.known ? s.stateText : "--";
 			small = s.known ? (s.totalMinutes ? fmtDur(s.totalMinutes) + " cycle ready" : "Ready") : "";
+			if (s.online === false) { small = s.lastContact ? "last seen " + fmtAgo(s.lastContact) : "not connected"; }
 			setText("endsAt", "");
 		}
 		frac = Math.max(0, Math.min(1, frac));
@@ -744,7 +752,7 @@ html.light, .light body { background: #f2f2f7; color: #1c1c1e; }
 		}
 		setInterval(function () {
 			renderClock();
-			if (status) { setText("subline", status.busy ? status.busyText : (status.known ? (status.modeName || "Mode unknown") + " · updated " + fmtAgo(status.updated) : $("subline").textContent)); }
+			if (status) { render(); }
 		}, 5000);
 		// keep the page fresh while it's open (the driver throttles real polls)
 		setInterval(function () { if (!demo) { requestStatus(); } }, 30000);
