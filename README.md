@@ -7,7 +7,7 @@ A Control4 DriverWorks **Experience driver** for Zodiac / Polaris robotic pool c
 - **Change the cleaning mode:** Floor Only, Floor & Walls, Smart Floor & Walls, Waterline Only. Each mode shows its cycle length.
 - **Adjust the cleaning time:** add or remove time in the robot's step size (usually 15 minutes). The page shows the mode's default length, the extra time and the total.
 
-**Current version:** 14 · **File:** `PoolRobotButton.c4z` · **Proxy:** `uibutton` with a driver-hosted web view
+**Current version:** 16 · **File:** `PoolRobotButton.c4z` · **Proxy:** `uibutton` with a driver-hosted web view
 
 | Dark theme, cleaning | Light theme, idle | Phone |
 |---|---|---|
@@ -36,6 +36,8 @@ The page follows the Control4 X4 look, in dark and light themes, and always fits
 3. Fill in the properties below.
 4. In the room's **Navigator** properties, make the **Pool Robot** button visible in the menus where you want it.
 5. Refresh Navigators.
+
+**Upgrading from v14 or v15:** add the new `.c4z` over the existing driver; nothing to reconfigure.
 
 **Upgrading from v13 or earlier:** add the new `.c4z` over the existing driver. The selected robot, credentials and canister state are kept. Two behavior changes:
 - Tapping the icon now **opens the control page** instead of toggling the robot. Use the page's Start/Stop button, or the **Toggle Cleaning** command in programming.
@@ -135,7 +137,9 @@ State-change events are detected from status reports, so they depend on polling 
 
 **Status fields read:** `state`, `prCyc`, `cycleStartTime`, `durations` (`waterTim`, `quickTim`, `smartTim`, `deepTim`, `firstSmartTim`), `stepper`, `stepperAdjTime`, `canister`, `errorState`, `totalHours`, `sensors.sns_1`. Time remaining = `cycleStartTime` + (mode duration + `stepper`) − now. Before the robot has learned its Smart cycle, `smartTim` is 0 and `firstSmartTim` is used.
 
-**Page ↔ driver.** The page (`www/ui/index.html`, declared via `web_view_url` and `mobile_web_view_enabled`) uses the UI Button proxy's JavaScript API. It sends commands with `C4.sendCommand(...)` and receives status through `C4:SendDataToUI`, as one `<pool_robot>` element holding a JSON object. The page is self-contained (inline CSS/JS) and written for older touchscreen browsers (ES5, no CSS variables or grid).
+**Page ↔ driver.** The page (`www/ui/index.html`, declared via `web_view_url` and `mobile_web_view_enabled`) uses the UI Button proxy's JavaScript API. It sends commands with `C4.sendCommand(cmd, params, false, true)`, which reaches the driver's `UIRequest()` and returns the new status, and it also receives status pushes through `C4:SendDataToUI`, as one `<pool_robot>` element holding a JSON object. The driver opens the page as `index.html?d=<device id>` and includes the same id in each status, so the page ignores pushes from any other Pool Robot driver.
+
+**Button start-up.** The UI Button proxy ignores the page address and icon if they arrive before it's ready, so the driver sends them at start-up, again after 3 and 20 seconds, and whenever the proxy asks (`GET_URL` / `REFRESH`). The icon is otherwise sent only when the robot starts or stops. The page is self-contained (inline CSS/JS) and written for older touchscreen browsers (ES5, no CSS variables or grid).
 
 **Look.** The page follows the Control4 X4 app's style: neutral, flat cards and inverted colours for the selected option, in matching dark and light themes.
 
@@ -150,6 +154,7 @@ Set **Debug Mode** to `Print` and open the **Lua** tab in Composer.
 | Symptom | Likely cause and fix |
 |---|---|
 | Tapping the icon doesn't open a page | OS older than 3.1.3, or an outdated Control4 app on the phone. Also refresh Navigators after upgrading. |
+| Page stays on "Connecting..." while Composer shows the driver working | The page isn't receiving the driver's status. Select the driver in Composer, open the **Lua** tab and watch the output while you open the page (Debug Mode isn't needed). `[Pool Robot] panel request via Navigator: GetStatus` means the page reaches the driver; `[Pool Robot panel] panel start \| C4 api present` means Navigator's bridge exists on that device; `first ... payload type=... starts: ...` shows the format Navigator uses; `unrecognised ... payload` appears only for a format the page doesn't handle yet. Send those lines to whoever maintains the driver. |
 | Page says "Finish setup in Composer" | Email, password or robot isn't set. |
 | `Login failed (401/403)` | Wrong credentials; check them in the iAquaLink app. |
 | "Robot didn't respond" | The authorize step timed out; the robot may be offline or out of the water. |
@@ -213,6 +218,8 @@ The `icons/` source artwork, `tools/` and `www/icons-old/` in the repo aren't in
 
 | Version | Changes |
 |---|---|
+| 16 | Fix for the page staying on "Connecting..." (the same issue found in the Hatch Rest driver). The page now reads the driver's status in every form Navigator may deliver it: plain XML, XML escaped once or twice, numeric escapes, a JSON-quoted string, an object, or the direct return value of the command. Added diagnostics to the Lua log (see Troubleshooting). |
+| 15 | Navigator reliability fixes, matching the Hatch Rest driver: the page address and icon are re-sent 3 and 20 seconds after start-up and when the proxy asks for them, so a Navigator no longer misses them. Page commands now go through `UIRequest`, and parameters are accepted in every form Navigators send them, so changing the cleaning mode from the page works on every Navigator. Each page only accepts status from its own driver. The icon is sent only when the state changes. |
 | 14 | Rebuilt as an Experience driver with a control page: live status and countdown, start/stop, cleaning mode, extra cleaning time. The page follows the X4 look with dark and light themes (**UI Theme** property), fits any screen without scrolling, and is built to load in the app away from home. New commands (Toggle Cleaning, Set Cleaning Mode, Add/Reduce Time, Set Extra Time, Refresh Status), events (Cleaning Started/Stopped, Robot Error), variables and status properties. Commands now go through a queued WebSocket session. Tapping the icon opens the page instead of toggling. Navigation icons are now black and white, without the OFF/CLEANING text. |
 | 13 | Added the **Canister** property and the **Canister Full** / **Canister Emptied** events. |
 | 12 | Proxy defaults to "Pool Robot"; Composer uses the robot icons. |

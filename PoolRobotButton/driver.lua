@@ -26,7 +26,7 @@
 
 local json = require("dkjson")
 
-DRIVER_VERSION = "14"
+DRIVER_VERSION = "16"
 
 -- ===================== Constants =====================
 local LOGIN_URL   = "https://prod.zodiac-io.com/users/v1/login"
@@ -115,6 +115,9 @@ gPollTimerId = nil
 gTickTimerId = nil
 gStepTimerId = nil
 gPostCmdTimerId = nil
+gUrlTimer1 = nil
+gUrlTimer2 = nil
+gIconState = nil      -- last icon sent to the proxy
 
 -- ===================== Logging =====================
 -- C4:ErrorLog always writes to the driver log. print() reaches Composer's
@@ -185,10 +188,32 @@ function ParseMode(value)
 	return nil
 end
 
-function ParamValue(tParams, ...)
-	if type(tParams) ~= "table" then
-		return nil
+-- Params from the web page can arrive as a table, as a JSON string, or as
+-- a table holding the JSON string under a single key (varies by Navigator).
+function NormalizeParams(tParams)
+	if type(tParams) == "string" then
+		local t = json.decode(tParams)
+		return type(t) == "table" and t or {}
 	end
+	if type(tParams) ~= "table" then
+		return {}
+	end
+	local only, count = nil, 0
+	for _, v in pairs(tParams) do
+		count = count + 1
+		only = v
+	end
+	if count == 1 and type(only) == "string" and string.match(only, "^%s*{") then
+		local t = json.decode(only)
+		if type(t) == "table" then
+			return t
+		end
+	end
+	return tParams
+end
+
+function ParamValue(tParams, ...)
+	tParams = NormalizeParams(tParams)
 	for _, k in ipairs({ ... }) do
 		if tParams[k] ~= nil then
 			return tParams[k]
@@ -243,9 +268,12 @@ function OnDriverInit()
 end
 
 function OnDriverLateInit()
-	-- web_view_url is declared in driver.xml; re-send it in case the
-	-- project was upgraded from the plain-button version of this driver.
-	C4:SendToProxy(PROXY_BINDING, "URL_CHANGED", { url = UiUrl() })
+	-- The UI Button proxy ignores URL_CHANGED / ICON_CHANGED sent before it's
+	-- ready, so publish shortly after start-up and again later as a safety
+	-- net (same fix as the Hatch driver).
+	PublishUrlAndIcon()
+	gUrlTimer1 = C4:AddTimer(3, "SECONDS", false)
+	gUrlTimer2 = C4:AddTimer(20, "SECONDS", false)
 	if HaveCredentials() then
 		RefreshRobotList()
 	end
@@ -254,10 +282,30 @@ end
 
 function OnDriverDestroyed()
 	CloseWebSocket()
+	for _, id in ipairs({ gPollTimerId, gTickTimerId, gPostCmdTimerId, gUrlTimer1, gUrlTimer2 }) do
+		C4:KillTimer(id)
+	end
 end
 
+function PackageName()
+	local ok, f = pcall(function() return C4:GetDriverFileName() end)
+	if ok and f ~= nil and f ~= "" then
+		return (tostring(f):gsub("%.c4z$", ""))
+	end
+	return "PoolRobotButton"
+end
+
+-- ?d= lets the page ignore status pushes from other Pool Robot drivers
+-- (SendDataToUI reaches every open driver page).
 function UiUrl()
-	return "controller://driver/PoolRobotButton/ui/index.html"
+	return string.format("controller://driver/%s/ui/index.html?d=%s",
+		PackageName(), tostring(C4:GetDeviceID()))
+end
+
+function PublishUrlAndIcon()
+	C4:SendToProxy(PROXY_BINDING, "URL_CHANGED", { url = UiUrl() })
+	gIconState = nil -- force a resend
+	SetIcon(IsActiveState(gStatus.state))
 end
 
 function OnPropertyChanged(sProperty)
@@ -316,6 +364,9 @@ function OnTimerExpired(idTimer)
 	elseif idTimer == gStepTimerId then
 		gStepTimerId = nil
 		OnCommandStepDone(false)
+	elseif idTimer == gUrlTimer1 or idTimer == gUrlTimer2 then
+		if idTimer == gUrlTimer1 then gUrlTimer1 = nil else gUrlTimer2 = nil end
+		PublishUrlAndIcon()
 	elseif idTimer == gPostCmdTimerId then
 		gPostCmdTimerId = nil
 		PollStatus(true)
@@ -368,8 +419,27 @@ end
 
 -- Synchronous UI requests: the reply is delivered to the page's
 -- onDataToUi() callback, so always answer with the current status.
+gSeenUIRequest = {}
+
 function UIRequest(sCommand, tParams)
-	HandleCommand(sCommand, tParams)
+	-- Always logged (not just in Debug Mode): the first request of each kind,
+	-- so the log shows whether the page is reaching the driver.
+	if not gSeenUIRequest[sCommand] then
+		gSeenUIRequest[sCommand] = true
+		local line = "panel request via Navigator: " .. tostring(sCommand) .. " (params type " .. type(tParams) .. ")"
+		C4:ErrorLog("Pool Robot: " .. line)
+		print("[Pool Robot] " .. line)
+	end
+	if sCommand == "PanelLog" then
+		local p = NormalizeParams(tParams)
+		C4:ErrorLog("Pool Robot panel: " .. tostring(p.m or p.M or ""))
+		print("[Pool Robot panel] " .. tostring(p.m or p.M or ""))
+		return "<pool_robot/>"
+	end
+	local ok, err = pcall(HandleCommand, sCommand, NormalizeParams(tParams))
+	if not ok then
+		DebugPrint("UIRequest " .. tostring(sCommand) .. " failed: " .. tostring(err))
+	end
 	return StatusXml()
 end
 
@@ -380,6 +450,8 @@ function ReceivedFromProxy(idBinding, sCommand, tParams)
 	if sCommand == "SELECT" then
 		PushStatusToUI()
 		PollStatus(false)
+	elseif sCommand == "GET_URL" or sCommand == "REFRESH" then
+		PublishUrlAndIcon()
 	end
 end
 
@@ -725,6 +797,11 @@ function PublishStatus(fireEvents)
 end
 
 function SetIcon(cleaning)
+	local icon = cleaning and "Selected" or "Default"
+	if icon == gIconState then
+		return
+	end
+	gIconState = icon
 	C4:SendToProxy(PROXY_BINDING, "ICON_CHANGED", {
 		icon = cleaning and "Selected" or "Default",
 		icon_description = cleaning and "Cleaning" or "Idle",
@@ -769,6 +846,7 @@ function BuildUiStatus(d)
 	local configured = HaveCredentials() and GetSelectedSerial() ~= nil
 	return {
 		v = 1,
+		dev = tostring(C4:GetDeviceID()),
 		theme = string.lower(Properties["UI Theme"] or "Auto"),
 		configured = configured,
 		known = gStatusKnown,

@@ -350,38 +350,52 @@ html.light, .light body { background: #f2f2f7; color: #1c1c1e; }
 	function send(cmd, params) {
 		if (demo) { Demo.command(cmd, params || {}); return; }
 		try {
-			// async=true -> driver ExecuteCommand(); sendToProtocol=true -> our driver
-			window.C4.sendCommand(cmd, JSON.stringify(params || {}), true, true);
+			// Synchronous request (async=false) -> the driver's UIRequest(); its
+			// reply (the new status) comes back through onDataToUi(). Same
+			// path as the Hatch panel, which is known to work in Navigator.
+			receive(window.C4.sendCommand(cmd, JSON.stringify(params || {}), false, true), "return");
 		} catch (e) {
 			showProblem("Couldn't send command: " + e);
 		}
 	}
 	function requestStatus() {
 		if (demo) { Demo.push(); return; }
-		try { window.C4.sendCommand("GetStatus", "{}", false, true); } catch (e) { }
+		try { receive(window.C4.sendCommand("GetStatus", "{}", false, true), "return"); } catch (e) { }
 	}
 
-	// Broker turns the driver's <pool_robot>JSON</pool_robot> DataToUI into
-	// JSON. Dig the payload out however it was wrapped.
+	// How Navigator hands the driver's <pool_robot>JSON</pool_robot> to the
+	// page varies (seen with the Hatch panel): plain XML, XML escaped once or
+	// twice, numeric escapes, a JSON-quoted string, an object (Broker's XML ->
+	// JSON conversion, with or without "#text"), or sendCommand's return
+	// value. Peel layers until the status object appears.
+	function unescapeXml(t) {
+		return t.replace(/&#x([0-9a-f]+);/gi, function (m, h) { return String.fromCharCode(parseInt(h, 16)); })
+			.replace(/&#(\d+);/g, function (m, d) { return String.fromCharCode(parseInt(d, 10)); })
+			.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+			.replace(/&amp;/g, "&");
+	}
+	function isStatus(o) { return o && typeof o === "object" && o.v === 1 && o.hasOwnProperty("stateText"); }
+
 	function extract(obj, depth) {
-		if (obj === null || obj === undefined || depth > 6) { return null; }
+		if (obj === null || obj === undefined || depth > 8) { return null; }
 		if (typeof obj === "string") {
 			var t = obj.replace(/^\s+|\s+$/g, "");
-			if (t.charAt(0) === "{") {
-				try { return extract(JSON.parse(t), depth + 1); } catch (e) { return null; }
+			if (!t) { return null; }
+			var c = t.charAt(0);
+			if (c === "{" || c === "[" || c === '"') {
+				try { return extract(JSON.parse(t), depth + 1); } catch (e) { }
 			}
-			if (t.charAt(0) === "<") {
-				var m = t.match(/<pool_robot>([\s\S]*)<\/pool_robot>/);
-				if (m) {
-					var txt = m[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
-					return extract(txt, depth + 1);
-				}
+			var m = t.match(/<pool_robot>([\s\S]*?)<\/pool_robot>/);
+			if (m) { return extract(unescapeXml(m[1]), depth + 1); }
+			if (/&(lt|gt|quot|amp|apos|#\d+|#x[0-9a-f]+);/i.test(t)) {
+				var u = unescapeXml(t);
+				if (u !== t) { return extract(u, depth + 1); }
 			}
 			return null;
 		}
 		if (typeof obj !== "object") { return null; }
-		if (obj.v === 1 && obj.hasOwnProperty("stateText")) { return obj; }
-		var keys = ["pool_robot", "#text", "text", "value", "_", "data", "response"];
+		if (isStatus(obj)) { return obj; }
+		var keys = ["pool_robot", "#text", "text", "value", "_", "data", "response", "result"];
 		for (var i = 0; i < keys.length; i++) {
 			if (obj.hasOwnProperty(keys[i])) {
 				var r = extract(obj[keys[i]], depth + 1);
@@ -389,7 +403,7 @@ html.light, .light body { background: #f2f2f7; color: #1c1c1e; }
 			}
 		}
 		for (var k in obj) {
-			if (obj.hasOwnProperty(k) && typeof obj[k] === "object") {
+			if (obj.hasOwnProperty(k) && (typeof obj[k] === "object" || typeof obj[k] === "string")) {
 				var r2 = extract(obj[k], depth + 1);
 				if (r2) { return r2; }
 			}
@@ -397,10 +411,45 @@ html.light, .light body { background: #f2f2f7; color: #1c1c1e; }
 		return null;
 	}
 
-	window.onDataToUi = function (value) {
+	// ---------- diagnostics (to the driver's Lua log, never on screen) ----------
+	function describe(v) {
+		var t = typeof v, txt;
+		try { txt = t === "string" ? v : JSON.stringify(v); } catch (e) { txt = String(v); }
+		return "type=" + t + " starts: " + String(txt).substring(0, 160);
+	}
+	function panelLog(msg) {
+		if (demo) { return; }
+		try { window.C4.sendCommand("PanelLog", JSON.stringify({ m: msg }), false, true); } catch (e) { }
+	}
+	var sawFirstPayload = false, unrecognisedLogged = 0;
+
+	// Status pushes reach every open driver page, so ignore ones from other
+	// Pool Robot drivers. The driver adds ?d=<device id> to this page's URL.
+	var myDev = (function () {
+		var m = (window.location.search || "").match(/[?&]d=(\d+)/);
+		return m ? m[1] : null;
+	})();
+
+	function receive(value, source) {
+		if (value === null || value === undefined || value === "") { return; }
+		if (!sawFirstPayload) {
+			sawFirstPayload = true;
+			panelLog("first " + source + " payload " + describe(value));
+		}
 		var s = extract(value, 0);
-		if (s) { apply(s); }
-	};
+		if (!s) {
+			var txt = describe(value);
+			// empty acknowledgements (<pool_robot/>) and other drivers' pushes
+			// (e.g. the Hatch panel's) aren't problems
+			if (/pool_robot\s*\/|pool_robot&gt;\s*$|^type=\w+ starts: $/.test(unescapeXml(unescapeXml(txt))) || txt.indexOf("pool_robot") < 0) { return; }
+			if (unrecognisedLogged < 3) { unrecognisedLogged++; panelLog("unrecognised " + source + " payload: " + describe(value)); }
+			return;
+		}
+		if (myDev && s.dev && String(s.dev) !== myDev) { return; }
+		apply(s);
+	}
+
+	window.onDataToUi = function (value) { receive(value, "onDataToUi"); };
 	window.onVariable = function () { };
 	window.onSendCommandError = function (message) { showProblem("Command failed: " + message); };
 	window.onSubscribeToDataToUiError = function (message) { if (window.console) { console.log("subscribe error: " + message); } };
@@ -690,6 +739,7 @@ html.light, .light body { background: #f2f2f7; color: #1c1c1e; }
 			Demo.push();
 		} else {
 			try { window.C4.subscribeToDataToUi(true); } catch (e) { }
+			panelLog("panel start | C4 api present | d=" + (myDev || "none") + " | " + (navigator.userAgent || "").substring(0, 80));
 			requestStatus();
 		}
 		setInterval(function () {

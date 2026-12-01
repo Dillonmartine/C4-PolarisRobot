@@ -6,8 +6,8 @@
 	<name>Pool Robot (iAquaLink)</name>
 	<model>Pool Robot (iAquaLink)</model>
 	<created>07/27/2026 12:00 PM</created>
-	<modified>11/29/2026 12:00 PM</modified>
-	<version>14</version>
+	<modified>12/01/2026 10:30 AM</modified>
+	<version>16</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
